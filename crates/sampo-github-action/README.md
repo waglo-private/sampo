@@ -41,7 +41,7 @@ jobs:
           # Options here, see below
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}     # For Cargo packages (optional)
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }} # For Cargo packages (optional)
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}         # For npm packages (optional, not needed with trusted publishing)
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}     # For Hex packages (optional)
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }} # For PyPI packages via uv (optional)
@@ -60,13 +60,13 @@ jobs:
 
 ### Creating GitHub Releases and Discussions
 
-Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets.
+Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets. To release only some packages, such as one app in a monorepo, set it to a comma-separated list of package names instead (e.g., `my-app`).
 
 To also open a GitHub Discussion for each release, set `open-discussion` to `true` (all packages) or a comma-separated list of package names (e.g., `sampo,sampo-github-action`). Use `discussion-category` to specify the target category.
 
 ### Uploading release assets in GitHub Releases
 
-Build binaries or archives in earlier workflow steps, then pass their paths or glob patterns through the `release-assets` input for upload. Patterns are resolved relative to `working-directory` unless absolute.
+Build binaries or archives in earlier workflow steps, then pass their paths or glob patterns through the `release-assets` input for upload. Patterns are resolved relative to `working-directory` unless absolute. A release with assets stays a draft until they are all uploaded, so the action works with GitHub's immutable releases.
 
 - Separate multiple entries with commas or new lines.
 - Use `=>` to rename matches (for example `dist/*.zip => my-tool.zip`).
@@ -83,9 +83,6 @@ Example:
       target/release/my-cli => my-cli-{{tag}}
       dist/{{crate}}-v{{version}}-*.tar.gz
 ```
-
-> [!IMPORTANT]
-> GitHub's **Immutable releases** repository setting must be disabled for release asset uploads to work.
 
 ### Using outputs to conditionally run steps
 
@@ -133,8 +130,8 @@ The action supports the following inputs:
 - `pr-title`: title of the release PR that `auto` prepares (defaults to `Release (<current-branch>)`).
 - `stabilize-pr-branch`: working branch used for the stabilize PR that `auto` prepares (defaults to `stabilize/<current-branch>` with `/` replaced by `-`).
 - `stabilize-pr-title`: title of the stabilize PR that `auto` prepares (defaults to `Release stable (<current-branch>)`).
-- `create-github-release`: if `true`, create GitHub Releases for new tags.
-- `open-discussion`: create a GitHub Discussion for released packages. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `sampo,sampo-github-action`). Requires `create-github-release: true`.
+- `create-github-release`: create GitHub Releases for new tags. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `my-app`).
+- `open-discussion`: create a GitHub Discussion for released packages. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `sampo,sampo-github-action`). Only applies to the releases `create-github-release` creates.
 - `discussion-category`: preferred Discussions category slug when creating releases.
 - `release-assets`: comma or newline separated list of paths or glob patterns for pre-built artifacts to upload when creating GitHub releases. Use `=>` to rename matches (e.g. `dist/*.zip => my-tool.zip`). Placeholders `{{tag}}`, `{{crate}}`, and `{{version}}` are available.
 - `github-token`: GitHub token to create/update PRs (defaults to `GITHUB_TOKEN` env).
