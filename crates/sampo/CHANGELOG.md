@@ -1,5 +1,11 @@
 # sampo
 
+## 0.28.0 — 2026-11-29
+
+### Patch changes
+
+- Merged upstream bruits/sampo up to its 2026-11-29 release (sampo 0.25.0, sampo-core 0.21.0, sampo-github-action 0.23.0): the GitHub Action supports immutable releases and takes a package list for `create-github-release`; `sampo publish` and `sampo release` read a crate's target-specific dependencies; `sampo publish` finds the build of a uv workspace member; `sampo update` finds releases newer than 0.17.4. **⚠️ breaking change:** `ManifestMetadata::get_dependency_constraint` and `ManifestMetadata::is_dependency_pinned` are removed from `sampo_core::adapters::cargo`.
+
 ## 0.27.0 — 2026-11-29
 
 ### Minor changes
