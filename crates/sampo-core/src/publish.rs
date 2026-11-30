@@ -656,11 +656,9 @@ fn released_at_head(
             )
         }
     };
-    let tagged_before = tags.iter().any(|tag| {
-        config.parse_tag(tag).is_some_and(|(name, version)| {
-            name == package.name && config.build_tag_name(package.kind, &name, &version) == *tag
-        })
-    });
+    let tagged_before = tags
+        .iter()
+        .any(|tag| config.is_tag_of(package.kind, &package.name, tag));
     if !tagged_before {
         return Ok(false);
     }

@@ -186,6 +186,7 @@ npm_stage = false
 
 - `{ecosystem}` — `cargo`, `npm`, `hex`, `pypi`, `packagist`, `maven`, or `rubygems`.
 - `{package_name}` — the package's local name.
+- `{package_unscoped_name}` — the package's name without its npm scope: `@scope/foo` gives `foo`. Names without a scope are left whole. Two packages that differ only by their scope then get the same tag.
 - `{version}` — the released version (required).
 
 > [!IMPORTANT]

@@ -524,7 +524,15 @@ impl Config {
             .render(kind, package_name, version)
     }
 
-    /// Parses a tag and returns `(package_name, version)`.
+    /// Whether `tag` is one this package would get, at any version.
+    pub fn is_tag_of(&self, kind: PackageKind, package_name: &str, tag: &str) -> bool {
+        self.parse_tag(tag).is_some_and(|(_name, version)| {
+            self.build_tag_name(kind, package_name, &version) == tag
+        })
+    }
+
+    /// Parses a tag and returns `(package_name, version)`. The name lacks its npm scope when
+    /// the template uses `{package_unscoped_name}`: compare with [`Self::is_tag_of`] instead.
     ///
     /// Tries the short-tag template first (it typically lacks `{package_name}`
     /// and only matches the one configured package), then the regular template.
@@ -540,7 +548,10 @@ impl Config {
         }
 
         if let Some(captured) = self.git_tag_format.match_tag(tag)
-            && let (Some(name), Some(version)) = (captured.package_name, captured.version)
+            && let (Some(name), Some(version)) = (
+                captured.package_name.or(captured.unscoped_package_name),
+                captured.version,
+            )
         {
             return Some((name, version));
         }
@@ -1215,6 +1226,40 @@ mod tests {
         assert_eq!(config.parse_tag("vfoo"), None);
         assert_eq!(config.parse_tag("v01.2.3"), None);
         assert_eq!(config.parse_tag("v"), None);
+    }
+
+    #[test]
+    fn a_tag_format_can_leave_out_the_npm_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(
+            temp.path().join(".sampo/config.toml"),
+            "[git]\ntag_format = \"{package_unscoped_name}-v{version}\"\n",
+        )
+        .unwrap();
+        let config = Config::load(temp.path()).unwrap();
+
+        assert_eq!(
+            config.build_tag_name(PackageKind::Npm, "@scope/foo", "1.2.3"),
+            "foo-v1.2.3"
+        );
+        // The scope cannot be read back from the tag.
+        assert_eq!(
+            config.parse_tag("foo-v1.2.3"),
+            Some(("foo".to_string(), "1.2.3".to_string()))
+        );
+        assert!(config.is_tag_of(PackageKind::Npm, "@scope/foo", "foo-v1.2.3"));
+        assert!(config.is_tag_of(PackageKind::Npm, "@scope/foo", "foo-v0.9.0"));
+        assert!(!config.is_tag_of(PackageKind::Npm, "@scope/bar", "foo-v1.2.3"));
+        assert!(!config.is_tag_of(PackageKind::Npm, "@scope/foo", "foo-v1.2"));
+    }
+
+    #[test]
+    fn is_tag_of_follows_the_default_format() {
+        let config = Config::default();
+        assert!(config.is_tag_of(PackageKind::Cargo, "pkg", "pkg-v0.9.0"));
+        assert!(!config.is_tag_of(PackageKind::Cargo, "pkg", "pkg-private-v0.9.0"));
+        assert!(!config.is_tag_of(PackageKind::Cargo, "pkg", "v0.9.0"));
     }
 
     #[test]

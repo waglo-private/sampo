@@ -7,6 +7,7 @@ use crate::error::{ActionError, Result};
 use crate::sampo::ReleasePlan;
 use glob::glob;
 use sampo_core::errors::SampoError;
+use sampo_core::tag_template::unscoped_name;
 use sampo_core::workspace::discover_workspace;
 use sampo_core::{
     Config as SampoConfig, PublishExtraArgs, current_branch, header_matches_release_version,
@@ -1009,7 +1010,13 @@ fn build_release_body_from_changelog(workspace: &Path, tag: &str) -> Option<Stri
     let crate_dir = ws
         .members
         .iter()
+        // A `{package_unscoped_name}` tag names the package without its npm scope.
         .find(|c| c.name == crate_name)
+        .or_else(|| {
+            ws.members
+                .iter()
+                .find(|c| unscoped_name(&c.name) == crate_name)
+        })
         .map(|c| c.path.clone())
         // Fallback to a conventional path if discovery failed to find it
         .unwrap_or_else(|| workspace.join("crates").join(&crate_name));

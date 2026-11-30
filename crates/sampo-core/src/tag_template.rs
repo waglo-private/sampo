@@ -7,6 +7,8 @@ use semver::Version;
 pub enum Placeholder {
     Ecosystem,
     PackageName,
+    /// The package name without its npm scope (`@scope/foo` gives `foo`).
+    PackageUnscopedName,
     Version,
 }
 
@@ -15,6 +17,7 @@ impl Placeholder {
         match token {
             "ecosystem" => Some(Self::Ecosystem),
             "package_name" => Some(Self::PackageName),
+            "package_unscoped_name" => Some(Self::PackageUnscopedName),
             "version" => Some(Self::Version),
             _ => None,
         }
@@ -39,11 +42,22 @@ pub struct TagTemplate {
 pub struct TagMatch {
     pub ecosystem: Option<PackageKind>,
     pub package_name: Option<String>,
+    /// What `{package_unscoped_name}` captured: the scope cannot be read back from the tag.
+    pub unscoped_package_name: Option<String>,
     pub version: Option<String>,
 }
 
+/// The package name without its npm scope: `@scope/foo` gives `foo`.
+pub fn unscoped_name(package_name: &str) -> &str {
+    package_name
+        .strip_prefix('@')
+        .and_then(|scoped| scoped.split_once('/'))
+        .map_or(package_name, |(_scope, name)| name)
+}
+
 impl TagTemplate {
-    /// Recognised placeholders: `{ecosystem}`, `{package_name}`, `{version}`.
+    /// Recognised placeholders: `{ecosystem}`, `{package_name}`,
+    /// `{package_unscoped_name}`, `{version}`.
     /// `{` / `}` are not escapable.
     pub fn parse(input: &str) -> Result<Self, SampoError> {
         let trimmed = input.trim();
@@ -69,7 +83,7 @@ impl TagTemplate {
                     let placeholder = Placeholder::from_token(token).ok_or_else(|| {
                         SampoError::Config(format!(
                             "tag format template '{trimmed}' contains unknown placeholder '{{{token}}}'. \
-                             Allowed placeholders: {{ecosystem}}, {{package_name}}, {{version}}."
+                             Allowed placeholders: {{ecosystem}}, {{package_name}}, {{package_unscoped_name}}, {{version}}."
                         ))
                     })?;
                     if !buffer.is_empty() {
@@ -146,6 +160,9 @@ impl TagTemplate {
                 Segment::Literal(text) => out.push_str(text),
                 Segment::Placeholder(Placeholder::Ecosystem) => out.push_str(kind.as_str()),
                 Segment::Placeholder(Placeholder::PackageName) => out.push_str(package_name),
+                Segment::Placeholder(Placeholder::PackageUnscopedName) => {
+                    out.push_str(unscoped_name(package_name))
+                }
                 Segment::Placeholder(Placeholder::Version) => out.push_str(version),
             }
         }
@@ -160,6 +177,7 @@ impl TagTemplate {
             Some(TagMatch {
                 ecosystem: state.ecosystem,
                 package_name: state.package_name,
+                unscoped_package_name: state.unscoped_package_name,
                 version: state.version,
             })
         } else {
@@ -172,6 +190,7 @@ impl TagTemplate {
 struct MatchState {
     ecosystem: Option<PackageKind>,
     package_name: Option<String>,
+    unscoped_package_name: Option<String>,
     version: Option<String>,
 }
 
@@ -274,6 +293,15 @@ fn apply_capture(state: &mut MatchState, placeholder: Placeholder, captured: &st
                 return false;
             }
             state.package_name = Some(captured.to_string());
+            true
+        }
+        Placeholder::PackageUnscopedName => {
+            if let Some(existing) = &state.unscoped_package_name
+                && existing != captured
+            {
+                return false;
+            }
+            state.unscoped_package_name = Some(captured.to_string());
             true
         }
         Placeholder::Version => {
@@ -427,6 +455,44 @@ mod tests {
         let m = t.match_tag("café—v1.2.3").unwrap();
         assert_eq!(m.package_name.as_deref(), Some("café"));
         assert_eq!(m.version.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn renders_a_scoped_name_without_its_scope() {
+        let t = template("{package_unscoped_name}-v{version}");
+        assert_eq!(
+            t.render(PackageKind::Npm, "@scope/foo", "0.1.0"),
+            "foo-v0.1.0"
+        );
+    }
+
+    #[test]
+    fn renders_an_unscoped_name_whole() {
+        let t = template("{package_unscoped_name}-v{version}");
+        assert_eq!(
+            t.render(PackageKind::Cargo, "sampo-core", "1.2.3"),
+            "sampo-core-v1.2.3"
+        );
+        // Only an npm scope is dropped: a Packagist vendor stays.
+        assert_eq!(
+            t.render(PackageKind::Packagist, "vendor/foo", "1.2.3"),
+            "vendor/foo-v1.2.3"
+        );
+    }
+
+    #[test]
+    fn matches_the_unscoped_name() {
+        let t = template("{package_unscoped_name}-v{version}");
+        let m = t.match_tag("foo-v0.1.0").unwrap();
+        assert_eq!(m.unscoped_package_name.as_deref(), Some("foo"));
+        assert!(m.package_name.is_none());
+        assert_eq!(m.version.as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn names_the_unscoped_placeholder_among_the_allowed_ones() {
+        let err = TagTemplate::parse("{kind}-{version}").unwrap_err();
+        assert!(format!("{err}").contains("{package_unscoped_name}"));
     }
 
     #[test]
