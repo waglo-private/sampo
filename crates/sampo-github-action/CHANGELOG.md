@@ -1,5 +1,11 @@
 # sampo-github-action
 
+## 0.24.0 — 2026-11-29
+
+### Minor changes
+
+- [6a3c25c](https://github.com/waglo-private/sampo/commit/6a3c25c11249b07ef6568b34b6453043eeaa7c6b) `tag_format` and `short_tags_format` take a new placeholder, `{package_unscoped_name}`: the package's name without its npm scope, so `@scope/foo` is tagged `foo-v1.2.3`. — Thanks Robin Millette!
+
 ## 0.23.2 — 2026-11-26
 
 ### Patch changes

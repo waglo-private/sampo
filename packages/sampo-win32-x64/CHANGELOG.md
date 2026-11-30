@@ -1,6 +1,6 @@
 # @bruits/sampo-win32-x64
 
-## 0.23.0 ... 0.26.3 — 2026-11-28
+## 0.23.0 ... 0.27.0 — 2026-11-29
 
 Version bump only, to follow other packages.
 
