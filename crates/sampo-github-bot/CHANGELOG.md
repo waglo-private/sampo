@@ -1,5 +1,11 @@
 # sampo-github-bot
 
+## 0.4.22 — 2026-12-21
+
+### Patch changes
+
+- Merged upstream bruits/sampo up to 2026-12-21: `mirrored` package groups (the npm platform packages now follow `cargo/sampo` and are published by Sampo itself, after `scripts/assemble-npm-binaries.sh` places their binaries), `sampo distribute` (Homebrew, AUR, S3), and the fixes to grouped dependents, inherited versions and Forgejo releases. The fork's additions are kept, among them the `{package_unscoped_name}` tag placeholder.
+
 ## 0.4.15 ... 0.4.21 — 2026-11-29
 
 Version bump only, to follow other packages.

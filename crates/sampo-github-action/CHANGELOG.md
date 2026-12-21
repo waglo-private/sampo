@@ -1,5 +1,17 @@
 # sampo-github-action
 
+## 0.26.0 — 2026-12-21
+
+### Minor changes
+
+- Merged upstream bruits/sampo up to 2026-12-21: `mirrored` package groups (the npm platform packages now follow `cargo/sampo` and are published by Sampo itself, after `scripts/assemble-npm-binaries.sh` places their binaries), `sampo distribute` (Homebrew, AUR, S3), and the fixes to grouped dependents, inherited versions and Forgejo releases. The fork's additions are kept, among them the `{package_unscoped_name}` tag placeholder.
+
+### Patch changes
+
+- [b854501](https://github.com/waglo-private/sampo/commit/b8545014004325e319e47b50e857a76ea47fbaca) In Python (PyPI) projects, fixed `sampo publish` skipping a package with a `Private :: Do Not Upload` classifier, and `ignore_unpublished` dropping it, when its `pyproject.toml` sets a uv `publish-url`. The package now goes to that index, and Sampo no longer checks public PyPI for its versions. — Thanks @jrandolf!
+- [12f6bc2](https://github.com/waglo-private/sampo/commit/12f6bc2d97c15a11498da554eafa6a61bc046852) Fixed updating an existing release pull request on Forgejo. — Thanks @vitaliytv!
+- [685ff3e](https://github.com/waglo-private/sampo/commit/685ff3e08ac5931744c978e6954df505958e91ce) Fixed the release step failing on Forgejo when the tag already has a published release, such as on a rerun. — Thanks @vitaliytv!
+
 ## 0.25.0 — 2026-11-29
 
 ### Minor changes
