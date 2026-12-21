@@ -8,9 +8,11 @@ use crate::sampo::ReleasePlan;
 use glob::glob;
 use sampo_core::errors::SampoError;
 use sampo_core::tag_template::unscoped_name;
+use sampo_core::types::PackageKind;
 use sampo_core::workspace::discover_workspace;
 use sampo_core::{
     Config as SampoConfig, PublishExtraArgs, current_branch, header_matches_release_version,
+    mirror_parents,
 };
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +63,7 @@ enum Mode {
     Auto,
     Release,
     Publish,
+    Distribute,
 }
 
 impl Mode {
@@ -69,6 +72,7 @@ impl Mode {
             "auto" | "automatic" => Mode::Auto,
             "release" => Mode::Release,
             "publish" => Mode::Publish,
+            "distribute" => Mode::Distribute,
             _ => Mode::Auto,
         }
     }
@@ -330,6 +334,12 @@ fn run() -> Result<()> {
 
     let repo_config = SampoConfig::load(&workspace).unwrap_or_default();
 
+    // Only reads releases that exist already, so it runs from any checkout, a tag's included.
+    if matches!(config.mode, Mode::Distribute) {
+        git::setup_bot_user(&workspace)?;
+        return sampo::run_distribute(&workspace, config.dry_run, &[]);
+    }
+
     let branch = current_branch()?;
     if !repo_config.is_release_branch(&branch) {
         return Err(SampoError::Release(format!(
@@ -384,8 +394,9 @@ fn determine_workspace(config: &Config) -> Result<PathBuf> {
 ///
 /// In `auto` mode we always run a dry `sampo release` first (`capture_release_plan`).
 /// If there are pending changesets we prepare/update the release PR (which runs a
-/// real `sampo release`). Otherwise we fall back to `post_merge_publish`, which
-/// reuses the same publish pipeline as the explicit `publish` mode. That pipeline
+/// real `sampo release`), unless the action itself is a dry run, which stops at the
+/// plan. Otherwise we fall back to `post_merge_publish`, which reuses the same publish
+/// pipeline as the explicit `publish` mode. That pipeline
 /// only publishes crates that still need it (via `sampo_core::run_publish`) and
 /// reports `published = true` only when a tag, release, or asset landed, so a
 /// plain commit without changesets will exit cleanly without pushing anything.
@@ -398,10 +409,21 @@ fn execute_operations(
 ) -> Result<bool> {
     let mut released = false;
 
+    // A wrong `[distribute]` entry fails here, while nothing is published yet.
+    let distributes = repo_config.distributes();
+    if distributes && matches!(config.mode, Mode::Auto | Mode::Publish) {
+        sampo::check_distribute_config(workspace)?;
+    }
+
     match config.mode {
         Mode::Auto => {
             let plan = sampo::capture_release_plan(workspace)?;
-            if plan.has_changes {
+            if plan.has_changes && config.dry_run {
+                println!(
+                    "Dry-run: detected {} pending release package(s); not preparing release PR.",
+                    plan.releases.len()
+                );
+            } else if plan.has_changes {
                 println!(
                     "Detected {} pending release package(s); preparing release PR.",
                     plan.releases.len()
@@ -431,7 +453,12 @@ fn execute_operations(
                 // Prerelease packages with preserved changesets need a stabilize PR even
                 // when there are no pending changesets in the regular changesets directory.
                 let prerelease_packages = collect_prerelease_packages(workspace)?;
-                if !prerelease_packages.is_empty() {
+                if !prerelease_packages.is_empty() && config.dry_run {
+                    println!(
+                        "Dry-run: no pending changesets but prerelease packages exist on branch '{}'; not preparing stabilize PR.",
+                        branch
+                    );
+                } else if !prerelease_packages.is_empty() {
                     println!(
                         "No pending changesets but prerelease packages exist on branch '{}'; checking for stabilize PR.",
                         branch
@@ -456,7 +483,7 @@ fn execute_operations(
                     None
                 };
                 let extra_args = build_publish_extra_args(config);
-                post_merge_publish(
+                let new_tags = post_merge_publish(
                     workspace,
                     config.dry_run,
                     &extra_args,
@@ -465,6 +492,9 @@ fn execute_operations(
                     github_client.as_ref(),
                     published,
                 )?;
+                if distributes {
+                    distribute_releases(workspace, config.dry_run, &new_tags, &github_options)?;
+                }
             }
         }
         Mode::Release => {
@@ -479,7 +509,7 @@ fn execute_operations(
                 None
             };
             let extra_args = build_publish_extra_args(config);
-            post_merge_publish(
+            let new_tags = post_merge_publish(
                 workspace,
                 config.dry_run,
                 &extra_args,
@@ -488,7 +518,12 @@ fn execute_operations(
                 github_client.as_ref(),
                 published,
             )?;
+            if distributes {
+                distribute_releases(workspace, config.dry_run, &new_tags, &github_options)?;
+            }
         }
+        // Handled before the release branch check.
+        Mode::Distribute => {}
     }
 
     Ok(released)
@@ -794,7 +829,8 @@ fn build_publish_extra_args(config: &Config) -> PublishExtraArgs {
     }
 }
 
-/// Run `sampo publish` and handle the post-merge duties (tag push, GitHub releases).
+/// Run `sampo publish` and handle the post-merge duties (tag push, GitHub releases), and
+/// return the tags it created, or would create in a dry run.
 /// Sets `published` only when a tag, release, or asset landed, so the workflow can tell if a
 /// real publish happened, and fails at the end when one did not land. Combined with
 /// `sampo_core::run_publish` (which skips crates already published or marked
@@ -807,7 +843,7 @@ fn post_merge_publish(
     github_options: &GitHubReleaseOptions,
     github_client: Option<&github::GitHubClient>,
     published: &mut bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Setup git identity for tag creation
     git::setup_bot_user(workspace)?;
 
@@ -843,7 +879,44 @@ fn post_merge_publish(
         println!("No new tags were created during publish.");
     }
 
-    Ok(())
+    Ok(new_tags)
+}
+
+/// Distribution reads the GitHub release of a tag, so it follows `create-github-release`:
+/// without it, a later `distribute` run does the work. Tags found at HEAD are included, so that
+/// a rerun retries a failed channel.
+fn distribute_releases(
+    workspace: &Path,
+    dry_run: bool,
+    new_tags: &[String],
+    github_options: &GitHubReleaseOptions,
+) -> Result<()> {
+    let mut tags = if dry_run {
+        new_tags.to_vec()
+    } else {
+        sampo_core::git::tags_at_head(workspace)?
+    };
+    // A commit that released nothing has nothing to distribute either.
+    if tags.is_empty() {
+        return Ok(());
+    }
+    if !github_options.create_github_release.is_enabled() {
+        println!(
+            "Skipping distribution: it reads the GitHub releases, which this run does not create (create-github-release is off). Run the action with `command: distribute` once they exist."
+        );
+        return Ok(());
+    }
+
+    let config = SampoConfig::load(workspace).ok();
+    tags.retain(|tag| {
+        github_options
+            .create_github_release
+            .matches_tag(tag, config.as_ref())
+    });
+    if tags.is_empty() {
+        return Ok(());
+    }
+    sampo::run_distribute(workspace, dry_run, &tags)
 }
 
 /// Completes the releases of the version tags already at HEAD too, which a rerun after a failure
@@ -858,10 +931,17 @@ fn push_tags_and_create_releases(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     let config = SampoConfig::load(workspace).ok();
+    let owners = config
+        .as_ref()
+        .map(|cfg| tag_owners(workspace, cfg))
+        .unwrap_or_default();
     let gets_release = |tag: &String| {
         github_options
             .create_github_release
             .matches_tag(tag, config.as_ref())
+            && !config
+                .as_ref()
+                .is_some_and(|cfg| is_mirror_tag(tag, cfg, &owners))
     };
 
     if dry_run {
@@ -905,7 +985,7 @@ fn push_tags_and_create_releases(
         return failures;
     };
 
-    match git::tags_at_head(workspace) {
+    match sampo_core::git::tags_at_head(workspace) {
         Ok(tags) => {
             let earlier_tags = tags.into_iter().filter(|tag| {
                 !new_tags.contains(tag) && parse_tag_with_config(tag, config.as_ref()).is_some()
@@ -1061,6 +1141,34 @@ fn build_release_body_from_changelog(workspace: &Path, tag: &str) -> Option<Stri
 
     let changelog = crate_dir.join("CHANGELOG.md");
     extract_changelog_section(&changelog, &version)
+}
+
+fn tag_owners(workspace: &Path, config: &SampoConfig) -> Vec<(PackageKind, String, bool)> {
+    let Ok(ws) = discover_workspace(workspace) else {
+        return Vec::new();
+    };
+    let Ok(parents) = mirror_parents(&ws, config) else {
+        return Vec::new();
+    };
+    ws.members
+        .iter()
+        .map(|info| {
+            let is_mirror = parents.contains_key(info.canonical_identifier());
+            (info.kind, info.name.clone(), is_mirror)
+        })
+        .collect()
+}
+
+/// A tag template without the ecosystem can give a mirror its parent's tag, so a tag
+/// counts as a mirror's only when every package building it is a mirror.
+fn is_mirror_tag(tag: &str, config: &SampoConfig, owners: &[(PackageKind, String, bool)]) -> bool {
+    config.parse_tag(tag).is_some_and(|(_, version)| {
+        let mut builders = owners
+            .iter()
+            .filter(|(kind, name, _)| config.build_tag_name(*kind, name, &version) == tag)
+            .peekable();
+        builders.peek().is_some() && builders.all(|(_, _, is_mirror)| *is_mirror)
+    })
 }
 
 /// Parse a tag through the configured templates (or the default templates
@@ -1274,6 +1382,21 @@ fn render_asset_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_tags_are_told_apart_from_their_parent_tags() {
+        let config = SampoConfig::default();
+        let owners = [
+            (PackageKind::Cargo, "cli".to_string(), false),
+            (PackageKind::Npm, "@acme/cli-linux".to_string(), true),
+            (PackageKind::Npm, "cli".to_string(), true),
+        ];
+
+        let mirror_tag = config.build_tag_name(PackageKind::Npm, "@acme/cli-linux", "1.2.0");
+        let parent_tag = config.build_tag_name(PackageKind::Cargo, "cli", "1.2.0");
+        assert!(is_mirror_tag(&mirror_tag, &config, &owners));
+        assert!(!is_mirror_tag(&parent_tag, &config, &owners));
+    }
 
     fn tag_is_prerelease(tag: &str) -> bool {
         tag_is_prerelease_with_config(tag, None)

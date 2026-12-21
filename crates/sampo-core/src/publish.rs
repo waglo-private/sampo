@@ -88,6 +88,7 @@ pub fn run_publish(
 ) -> Result<PublishOutput> {
     let ws = discover_workspace(root)?;
     let config = Config::load(&ws.root)?;
+    crate::mirror::validate_mirrors(&ws, &config)?;
 
     let branch = current_branch()?;
     if !config.is_release_branch(&branch) {
@@ -110,15 +111,7 @@ pub fn run_publish(
             continue;
         }
 
-        let adapter = match c.kind {
-            crate::types::PackageKind::Cargo => PackageAdapter::Cargo,
-            crate::types::PackageKind::Npm => PackageAdapter::Npm,
-            crate::types::PackageKind::Hex => PackageAdapter::Hex,
-            crate::types::PackageKind::PyPI => PackageAdapter::PyPI,
-            crate::types::PackageKind::Packagist => PackageAdapter::Packagist,
-            crate::types::PackageKind::Maven => PackageAdapter::Maven,
-            crate::types::PackageKind::RubyGems => PackageAdapter::RubyGems,
-        };
+        let adapter = PackageAdapter::from_kind(c.kind);
 
         let manifest = adapter.manifest_path(&c.path);
         if !adapter.is_publishable(&manifest)? {
@@ -1424,6 +1417,22 @@ fn main() {
     }
 
     #[test]
+    fn run_publish_refuses_a_mirror_behind_its_parent() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.1.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+
+        let err = workspace.run_publish(true).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("'cargo/bin' is at 1.0.0, but it mirrors 'cargo/cli' at 1.1.0"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn run_publish_allows_configured_branch() {
         let mut workspace = TestWorkspace::new();
         workspace.add_crate("foo", "0.1.0");
@@ -2363,6 +2372,15 @@ edition = "2021"
         fs::write(
             versionless.join("pyproject.toml"),
             "[project]\nname = \"internal-container\"\nclassifiers = [\"Private :: Do Not Upload\"]\n",
+        )
+        .unwrap();
+
+        // A versionless package that names a publish index stays skipped too.
+        let indexed = root.join("tools/internal-index");
+        fs::create_dir_all(&indexed).unwrap();
+        fs::write(
+            indexed.join("pyproject.toml"),
+            "[project]\nname = \"internal-index\"\nclassifiers = [\"Private :: Do Not Upload\"]\n\n[tool.uv]\npublish-url = \"https://private.example.com/upload/\"\n",
         )
         .unwrap();
 

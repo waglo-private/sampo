@@ -2,6 +2,7 @@ use crate::adapters::PackageAdapter;
 use crate::adapters::cargo::{ManifestMetadata, update_workspace_root_manifest};
 use crate::errors::{Result, SampoError, io_error_with_path};
 use crate::filters::should_ignore_package;
+use crate::mirror::{mirror_parents, mirrored_groups, refuse_mirror_changesets, validate_mirrors};
 use crate::types::{
     Bump, ChangelogCategory, ConstraintCheckResult, ConstraintViolation, DependencyUpdate,
     PackageInfo, PackageKind, PackageSpecifier, ReleaseOutput, ReleasedPackage, SpecResolution,
@@ -109,7 +110,7 @@ pub fn build_dependency_updates(updates: &[(String, String)]) -> Vec<DependencyU
         .collect()
 }
 
-fn resolve_package_spec<'a>(
+pub(crate) fn resolve_package_spec<'a>(
     workspace: &'a Workspace,
     spec: &PackageSpecifier,
 ) -> Result<&'a PackageInfo> {
@@ -138,6 +139,16 @@ fn resolve_package_spec<'a>(
 }
 
 fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Result<String> {
+    resolve_config_package(workspace, value, context)
+        .map(|info| info.canonical_identifier().to_string())
+}
+
+/// Resolves a package reference written in the configuration, naming `context` on failure.
+pub(crate) fn resolve_config_package<'a>(
+    workspace: &'a Workspace,
+    value: &str,
+    context: &str,
+) -> Result<&'a PackageInfo> {
     let spec = PackageSpecifier::parse(value).map_err(|reason| {
         SampoError::Config(format!(
             "{}: invalid package reference '{}': {}",
@@ -146,7 +157,7 @@ fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Re
     })?;
 
     match workspace.resolve_specifier(&spec) {
-        SpecResolution::Match(info) => Ok(info.canonical_identifier().to_string()),
+        SpecResolution::Match(info) => Ok(info),
         SpecResolution::NotFound { query } => Err(SampoError::Config(format!(
             "{}: package '{}' not found in the workspace.",
             context,
@@ -164,7 +175,7 @@ fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Re
     }
 }
 
-fn resolve_config_groups(
+pub(crate) fn resolve_config_groups(
     workspace: &Workspace,
     groups: &[Vec<String>],
     section: &str,
@@ -182,12 +193,14 @@ fn resolve_config_groups(
     Ok(resolved)
 }
 
-/// The fixed groups Sampo enforces: the user's `packages.fixed` config plus any implicit
-/// groups an ecosystem derives from its structure (Maven parent-inherited versions).
+/// The fixed groups Sampo enforces: the user's `packages.fixed` config, each
+/// `packages.mirrored` parent with its mirrors, and any implicit groups an ecosystem
+/// derives from its structure (Maven parent-inherited versions).
 /// Overlapping groups are merged so no package lands in two.
 fn enforced_fixed_groups(workspace: &Workspace, config: &Config) -> Result<Vec<Vec<String>>> {
     let mut groups =
         resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?;
+    groups.extend(mirrored_groups(workspace, config)?);
     groups.extend(PackageAdapter::implicit_fixed_groups(workspace));
     Ok(merge_overlapping_groups(groups))
 }
@@ -237,6 +250,16 @@ pub fn create_fixed_dependency_policy_entry(bump: Bump) -> (String, Bump) {
     )
 }
 
+/// Create a changelog entry for linked dependency group policy
+///
+/// Returns a tuple of (message, bump_type) suitable for adding to changelog messages
+pub fn create_linked_dependency_policy_entry(bump: Bump) -> (String, Bump) {
+    (
+        "Bumped due to linked dependency group policy".to_string(),
+        bump,
+    )
+}
+
 /// Create a changelog entry for a package an ecosystem couples structurally
 ///
 /// Distinct from the fixed-group entry: this coupling is derived from the manifests, so
@@ -255,19 +278,10 @@ pub fn create_structural_version_coupling_entry(bump: Bump) -> (String, Bump) {
 /// This helper function determines the semantic version bump type based on
 /// the difference between old and new version strings.
 pub fn infer_bump_from_versions(old_ver: &str, new_ver: &str) -> Bump {
-    let old_parts: Vec<u32> = old_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-    let new_parts: Vec<u32> = new_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-
-    if old_parts.len() >= 3 && new_parts.len() >= 3 {
-        if new_parts[0] > old_parts[0] {
-            Bump::Major
-        } else if new_parts[1] > old_parts[1] {
-            Bump::Minor
-        } else {
-            Bump::Patch
-        }
-    } else {
-        Bump::Patch
+    match (parse_version_string(old_ver), parse_version_string(new_ver)) {
+        (Ok(old), Ok(new)) if new.major > old.major => Bump::Major,
+        (Ok(old), Ok(new)) if new.minor > old.minor => Bump::Minor,
+        _ => Bump::Patch,
     }
 }
 
@@ -277,8 +291,11 @@ pub fn infer_bump_from_versions(old_ver: &str, new_ver: &str) -> Bump {
 /// dependency-related changelog entries. It identifies:
 /// - Packages bumped due to internal dependency updates ("Updated dependencies: ...")
 /// - Packages bumped due to fixed dependency group policy ("Bumped due to fixed dependency group policy")
+/// - Packages a `fixed`, `linked`, or structural group released above the level their own
+///   changesets ask for, so the changelog explains the higher version
 ///
-/// Returns no explanations when `changelog.automatic_entries` is `"collapse"`.
+/// When `changelog.automatic_entries` is `"collapse"`, only that last explanation remains,
+/// for packages with changesets of their own: the others collapse to a bump-only section.
 ///
 /// # Arguments
 /// * `changesets` - The changesets being processed
@@ -295,49 +312,55 @@ pub fn detect_all_dependency_explanations(
     releases: &BTreeMap<String, (String, String)>,
 ) -> Result<BTreeMap<String, Vec<(String, ChangelogCategory)>>> {
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
-    if config.changelog_automatic_entries == AutomaticEntries::Collapse {
-        return Ok(messages_by_pkg);
-    }
+    let collapse = config.changelog_automatic_entries == AutomaticEntries::Collapse;
+    let own_bumps = changeset_bumps(changesets, workspace)?;
     let include_kind = workspace.has_multiple_package_kinds();
 
-    // 1. Detect packages bumped due to fixed dependency group policy
+    // 1. Detect packages released only by a fixed or structural group
     let bumped_packages: BTreeSet<String> = releases.keys().cloned().collect();
-    let policy_packages =
-        detect_fixed_dependency_policy_packages(changesets, workspace, config, &bumped_packages)?;
+    let policy_packages = if collapse {
+        BTreeMap::new()
+    } else {
+        detect_fixed_dependency_policy_packages(changesets, workspace, config, &bumped_packages)?
+    };
 
-    // A package pulled in only by structural coupling never opted into a `fixed` group,
-    // so it gets its own wording. Declared membership wins when a package is in both.
-    let declared: BTreeSet<String> =
-        resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?
-            .into_iter()
-            .flatten()
-            .collect();
-    let structural: BTreeSet<String> = PackageAdapter::implicit_fixed_groups(workspace)
+    let mut groups: Vec<(GroupPolicy, Vec<String>)> = Vec::new();
+    for group in resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")? {
+        groups.push((GroupPolicy::Fixed, group));
+    }
+    for group in resolve_config_groups(workspace, &config.linked_dependencies, "packages.linked")? {
+        groups.push((GroupPolicy::Linked, group));
+    }
+    for group in mirrored_groups(workspace, config)?
         .into_iter()
-        .flatten()
-        .filter(|id| !declared.contains(id))
-        .collect();
-
-    for (pkg_name, policy_bump) in policy_packages {
-        // For accurate bump detection, infer from actual version changes
-        let actual_bump = if let Some((old_ver, new_ver)) = releases.get(&pkg_name) {
-            infer_bump_from_versions(old_ver, new_ver)
-        } else {
-            policy_bump
-        };
-
-        let (msg, bump_type) = if structural.contains(&pkg_name) {
-            create_structural_version_coupling_entry(actual_bump)
-        } else {
-            create_fixed_dependency_policy_entry(actual_bump)
-        };
-        messages_by_pkg
-            .entry(pkg_name)
-            .or_default()
-            .push((msg, ChangelogCategory::Bump(bump_type)));
+        .chain(PackageAdapter::implicit_fixed_groups(workspace))
+    {
+        groups.push((GroupPolicy::Structural, group));
     }
 
-    // 2. Detect packages bumped due to internal dependency updates
+    // 2. Explain the packages a group released, or raised above their own changesets
+    for (pkg_name, (old_ver, new_ver)) in releases {
+        let own_bump = own_bumps.get(pkg_name).copied();
+        let actual_bump = infer_bump_from_versions(old_ver, new_ver);
+        let raised =
+            actual_bump > own_bump.unwrap_or(Bump::Patch) && !(collapse && own_bump.is_none());
+        if !raised && !policy_packages.contains_key(pkg_name) {
+            continue;
+        }
+        if let Some((msg, bump_type)) =
+            group_raise_entry(pkg_name, actual_bump, &own_bumps, &groups)
+        {
+            messages_by_pkg
+                .entry(pkg_name.clone())
+                .or_default()
+                .push((msg, ChangelogCategory::Bump(bump_type)));
+        }
+    }
+    if collapse {
+        return Ok(messages_by_pkg);
+    }
+
+    // 3. Detect packages bumped due to internal dependency updates
     // Note: Even packages with explicit changesets can have dependency updates
 
     // Build new version lookup from releases
@@ -396,6 +419,59 @@ pub fn detect_all_dependency_explanations(
     Ok(messages_by_pkg)
 }
 
+/// In the order a package's groups are tried: declared before structural.
+enum GroupPolicy {
+    Fixed,
+    Linked,
+    Structural,
+}
+
+/// The entry explaining why a group released `pkg_name` at `bump`. The group holding a
+/// member whose own changesets reach that level caused it; with none, the level came
+/// through overlapping groups, and the first group listing the package is named.
+fn group_raise_entry(
+    pkg_name: &str,
+    bump: Bump,
+    own_bumps: &BTreeMap<String, Bump>,
+    groups: &[(GroupPolicy, Vec<String>)],
+) -> Option<(String, Bump)> {
+    // A linked group only raises released members, so it never causes a patch.
+    let mut containing = groups.iter().filter(|(policy, group)| {
+        !(matches!(policy, GroupPolicy::Linked) && bump == Bump::Patch)
+            && group.iter().any(|member| member == pkg_name)
+    });
+    let (policy, _) = containing
+        .clone()
+        .find(|(_, group)| {
+            group.iter().any(|member| {
+                member != pkg_name && own_bumps.get(member).is_some_and(|own| *own >= bump)
+            })
+        })
+        .or_else(|| containing.next())?;
+    Some(match policy {
+        GroupPolicy::Fixed => create_fixed_dependency_policy_entry(bump),
+        GroupPolicy::Linked => create_linked_dependency_policy_entry(bump),
+        GroupPolicy::Structural => create_structural_version_coupling_entry(bump),
+    })
+}
+
+fn changeset_bumps(
+    changesets: &[ChangesetInfo],
+    workspace: &Workspace,
+) -> Result<BTreeMap<String, Bump>> {
+    let mut bumps: BTreeMap<String, Bump> = BTreeMap::new();
+    for cs in changesets {
+        for (spec, bump, _) in &cs.entries {
+            let info = resolve_package_spec(workspace, spec)?;
+            let entry = bumps
+                .entry(info.canonical_identifier().to_string())
+                .or_insert(*bump);
+            *entry = (*entry).max(*bump);
+        }
+    }
+    Ok(bumps)
+}
+
 /// Detect packages that need fixed dependency group policy messages
 ///
 /// This function identifies packages that were bumped solely due to fixed dependency
@@ -407,14 +483,8 @@ pub fn detect_fixed_dependency_policy_packages(
     config: &Config,
     bumped_packages: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Bump>> {
-    // Build set of packages with direct changesets
-    let mut packages_with_changesets: BTreeSet<String> = BTreeSet::new();
-    for cs in changesets {
-        for (spec, _, _) in &cs.entries {
-            let info = resolve_package_spec(workspace, spec)?;
-            packages_with_changesets.insert(info.canonical_identifier().to_string());
-        }
-    }
+    let own_bumps = changeset_bumps(changesets, workspace)?;
+    let packages_with_changesets: BTreeSet<String> = own_bumps.keys().cloned().collect();
 
     let resolved_groups = enforced_fixed_groups(workspace, config)?;
 
@@ -496,24 +566,7 @@ pub fn detect_fixed_dependency_policy_packages(
             // Find the highest bump level in the group to determine the policy bump
             let group_bump = group
                 .iter()
-                .filter_map(|member_id| {
-                    if !packages_with_changesets.contains(member_id) {
-                        return None;
-                    }
-                    changesets
-                        .iter()
-                        .filter_map(|cs| {
-                            cs.entries.iter().find_map(|(spec, bump, _)| {
-                                let info = resolve_package_spec(workspace, spec).ok()?;
-                                if info.canonical_identifier() == member_id.as_str() {
-                                    Some(*bump)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .max()
-                })
+                .filter_map(|member_id| own_bumps.get(member_id).copied())
                 .max()
                 .unwrap_or(Bump::Patch);
 
@@ -541,6 +594,8 @@ struct PlanState {
     used_paths: BTreeSet<PathBuf>,
     releases: ReleasePlan,
     released_packages: Vec<ReleasedPackage>,
+    /// Left to the caller to print, for the plan it keeps: one it drops would repeat them.
+    constraint_warnings: Vec<String>,
 }
 
 /// Possible outcomes when computing a release plan from a set of changesets
@@ -564,20 +619,22 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
         )));
     }
 
-    // Validate fixed dependencies configuration
-    validate_fixed_dependencies(&config, &workspace)?;
+    validate_package_groups(&config, &workspace)?;
 
     let changesets_dir = workspace.root.join(".sampo").join("changesets");
     let prerelease_dir = workspace.root.join(".sampo").join("prerelease");
 
     let current_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
     let preserved_changesets = load_changesets(&prerelease_dir, &config.changesets_tags)?;
+    refuse_mirror_changesets(
+        &workspace,
+        &config,
+        current_changesets.iter().chain(&preserved_changesets),
+    )?;
     let preserved_targets = collect_preserved_targets(&preserved_changesets, &workspace)?;
 
-    let mut using_preserved = false;
-    let mut cached_plan_state: Option<PlanState> = None;
-
-    if current_changesets.is_empty() {
+    // The plan of the current changesets alone, which stands unless preserved ones ship too.
+    let current_plan = if current_changesets.is_empty() {
         if preserved_changesets.is_empty() {
             println!(
                 "No changesets found in {}",
@@ -600,7 +657,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
             });
         }
 
-        using_preserved = true;
+        None
     } else {
         match compute_plan_state(
             &current_changesets,
@@ -608,20 +665,18 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
             &config,
             &preserved_targets,
             false,
-            true,
         )? {
             PlanOutcome::Plan(plan) => {
                 let is_prerelease_preview = releases_include_prerelease(&plan.releases);
                 // Exited packages lose their pre-release marker in this release, so their
                 // preserved entries must ship with it.
-                if !preserved_changesets.is_empty()
+                let ships_preserved = !preserved_changesets.is_empty()
                     && (!is_prerelease_preview
-                        || !all_preserved_targets_in_prerelease(&preserved_changesets, &workspace)?)
-                {
-                    using_preserved = true;
-                } else {
-                    cached_plan_state = Some(plan);
-                }
+                        || !all_preserved_targets_in_prerelease(
+                            &preserved_changesets,
+                            &workspace,
+                        )?);
+                (!ships_preserved).then_some(plan)
             }
             PlanOutcome::NoApplicablePackages => {
                 if preserved_changesets.is_empty() {
@@ -631,7 +686,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-                using_preserved = true;
+                None
             }
             PlanOutcome::NoMatchingCrates => {
                 if preserved_changesets.is_empty() {
@@ -641,14 +696,14 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-                using_preserved = true;
+                None
             }
         }
-    }
+    };
 
     // Ahead of the preserved-changeset restore below, which is already a write.
     if !dry_run && any_lockfile_present(&workspace) {
-        let planned = match &cached_plan_state {
+        let planned = match &current_plan {
             Some(plan) => released_ecosystems(&workspace, &plan.releases),
             // No plan yet, and the real one needs the restore first.
             None => {
@@ -670,56 +725,32 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
     }
 
     let mut final_changesets;
-    let plan_state = if using_preserved {
-        if dry_run {
-            let filtered_preserved = filter_prerelease_entries(preserved_changesets, &workspace)?;
+    let plan_state = match current_plan {
+        Some(plan) => {
             final_changesets = current_changesets;
-            final_changesets.extend(filtered_preserved);
-        } else {
-            restore_stable_preserved_changesets(
-                &prerelease_dir,
-                &changesets_dir,
-                &workspace,
-                &config.changesets_tags,
-            )?;
-            final_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
+            plan
         }
+        None => {
+            if dry_run {
+                final_changesets = current_changesets;
+                final_changesets
+                    .extend(filter_prerelease_entries(preserved_changesets, &workspace)?);
+            } else {
+                restore_stable_preserved_changesets(
+                    &prerelease_dir,
+                    &changesets_dir,
+                    &workspace,
+                    &config.changesets_tags,
+                )?;
+                final_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
+            }
 
-        match compute_plan_state(
-            &final_changesets,
-            &workspace,
-            &config,
-            &preserved_targets,
-            false,
-            true,
-        )? {
-            PlanOutcome::Plan(plan) => plan,
-            PlanOutcome::NoApplicablePackages => {
-                println!("No applicable packages found in changesets.");
-                return Ok(ReleaseOutput {
-                    released_packages: vec![],
-                    dry_run,
-                });
-            }
-            PlanOutcome::NoMatchingCrates => {
-                println!("No matching workspace crates to release.");
-                return Ok(ReleaseOutput {
-                    released_packages: vec![],
-                    dry_run,
-                });
-            }
-        }
-    } else {
-        final_changesets = current_changesets;
-        match cached_plan_state {
-            Some(plan) => plan,
-            None => match compute_plan_state(
+            match compute_plan_state(
                 &final_changesets,
                 &workspace,
                 &config,
                 &preserved_targets,
                 false,
-                true,
             )? {
                 PlanOutcome::Plan(plan) => plan,
                 PlanOutcome::NoApplicablePackages => {
@@ -736,7 +767,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-            },
+            }
         }
     };
 
@@ -745,8 +776,12 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     } = plan_state;
 
+    for warning in &constraint_warnings {
+        eprintln!("{}", warning);
+    }
     print_release_plan(&workspace, &releases);
 
     let is_prerelease_release = releases_include_prerelease(&releases);
@@ -799,13 +834,18 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         )));
     }
 
-    validate_fixed_dependencies(&config, &workspace)?;
+    validate_package_groups(&config, &workspace)?;
 
     let changesets_dir = workspace.root.join(".sampo").join("changesets");
     let prerelease_dir = workspace.root.join(".sampo").join("prerelease");
 
     let current_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
     let preserved_changesets = load_changesets(&prerelease_dir, &config.changesets_tags)?;
+    refuse_mirror_changesets(
+        &workspace,
+        &config,
+        current_changesets.iter().chain(&preserved_changesets),
+    )?;
     let preserved_targets = collect_preserved_targets(&preserved_changesets, &workspace)?;
 
     if current_changesets.is_empty() && preserved_changesets.is_empty() {
@@ -855,7 +895,6 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         &config,
         &preserved_targets,
         true,
-        true,
     )? {
         PlanOutcome::Plan(plan) => plan,
         PlanOutcome::NoApplicablePackages => {
@@ -879,8 +918,12 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     } = plan_state;
 
+    for warning in &constraint_warnings {
+        eprintln!("{}", warning);
+    }
     print_release_plan(&workspace, &releases);
 
     if dry_run {
@@ -922,15 +965,12 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
     })
 }
 
-/// `report_warnings` is off for the preflight preview, whose plan the user never sees: its
-/// constraint warnings would reach them twice.
 fn compute_plan_state(
     changesets: &[ChangesetInfo],
     workspace: &Workspace,
     config: &Config,
     preserved_targets: &BTreeSet<String>,
     stabilize: bool,
-    report_warnings: bool,
 ) -> Result<PlanOutcome> {
     let (mut bump_by_pkg, messages_by_pkg, used_paths) =
         compute_initial_bumps(changesets, workspace, config)?;
@@ -999,11 +1039,6 @@ fn compute_plan_state(
     // This checks that internal dependency version constraints will be satisfied
     // after the planned bumps. Returns error for fixed/linked packages, warnings otherwise.
     let constraint_warnings = validate_dependency_constraints(&releases, workspace, config)?;
-    if report_warnings {
-        for warning in &constraint_warnings {
-            eprintln!("{}", warning);
-        }
-    }
 
     // Fail before any manifest is written when structural version coupling cannot hold,
     // keeping releases atomic.
@@ -1036,6 +1071,7 @@ fn compute_plan_state(
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     }))
 }
 
@@ -1707,23 +1743,14 @@ pub(crate) fn preflight_lockfile_tools(
     Ok(())
 }
 
-/// Widened by name rather than by identifier: the root-manifest rewrite is keyed on bare
-/// names, so a shared name drags the other ecosystem's root manifest in.
 pub(crate) fn released_ecosystems(
     workspace: &Workspace,
     releases: &ReleasePlan,
 ) -> BTreeSet<PackageKind> {
-    let released_names: BTreeSet<&str> = releases
+    releases
         .iter()
         .filter_map(|(identifier, _, _)| workspace.find_by_identifier(identifier))
-        .map(|pkg| pkg.name.as_str())
-        .collect();
-
-    workspace
-        .members
-        .iter()
-        .filter(|member| released_names.contains(member.name.as_str()))
-        .map(|member| member.kind)
+        .map(|pkg| pkg.kind)
         .collect()
 }
 
@@ -1742,14 +1769,7 @@ fn preview_released_ecosystems(
     preserved_targets: &BTreeSet<String>,
     stabilize: bool,
 ) -> Result<BTreeSet<PackageKind>> {
-    match compute_plan_state(
-        changesets,
-        workspace,
-        config,
-        preserved_targets,
-        stabilize,
-        false,
-    )? {
+    match compute_plan_state(changesets, workspace, config, preserved_targets, stabilize)? {
         PlanOutcome::Plan(plan) => Ok(released_ecosystems(workspace, &plan.releases)),
         PlanOutcome::NoApplicablePackages | PlanOutcome::NoMatchingCrates => Ok(BTreeSet::new()),
     }
@@ -1781,6 +1801,7 @@ fn compute_initial_bumps(
 
     for cs in changesets {
         let mut consumed_changeset = false;
+        let mut enriched: Option<String> = None;
         for (spec, bump, tag) in &cs.entries {
             let info = resolve_package_spec(ws, spec)?;
             if should_ignore_package(cfg, ws, info)? {
@@ -1801,25 +1822,24 @@ fn compute_initial_bumps(
                 })
                 .or_insert(*bump);
 
-            // Enrich message with commit info and acknowledgments
-            let commit_hash = get_commit_hash_for_path(&ws.root, &cs.path);
-            let enriched = if let Some(hash) = commit_hash {
-                enrich_changeset_message(
-                    &cs.message,
-                    &hash,
-                    &ws.root,
-                    repo_slug.as_deref(),
-                    github_token.as_deref(),
-                    cfg.changelog_show_commit_hash,
-                    cfg.changelog_show_acknowledgments
-                        .then_some(Acknowledgments {
-                            style: AcknowledgmentStyle::Mention,
-                            excluded: &cfg.changelog_exclude_acknowledgments,
-                        }),
-                )
-            } else {
-                cs.message.clone()
-            };
+            let message = enriched
+                .get_or_insert_with(|| match get_commit_hash_for_path(&ws.root, &cs.path) {
+                    Some(hash) => enrich_changeset_message(
+                        &cs.message,
+                        &hash,
+                        &ws.root,
+                        repo_slug.as_deref(),
+                        github_token.as_deref(),
+                        cfg.changelog_show_commit_hash,
+                        cfg.changelog_show_acknowledgments
+                            .then_some(Acknowledgments {
+                                style: AcknowledgmentStyle::Mention,
+                                excluded: &cfg.changelog_exclude_acknowledgments,
+                            }),
+                    ),
+                    None => cs.message.clone(),
+                })
+                .clone();
 
             // Determine changelog category based on tag presence
             let category = match tag {
@@ -1830,7 +1850,7 @@ fn compute_initial_bumps(
             messages_by_pkg
                 .entry(identifier)
                 .or_default()
-                .push((enriched, category));
+                .push((message, category));
         }
         if consumed_changeset {
             used_paths.insert(cs.path.clone());
@@ -1951,27 +1971,10 @@ fn apply_dependency_cascade(
                     continue;
                 }
 
-                // Determine bump level for this dependent
-                let dependent_bump = if find_fixed_group(dep_name).is_some() {
-                    // Fixed dependencies: same bump level as the dependency
-                    changed_bump
-                } else {
-                    // Normal dependencies: at least patch
-                    Bump::Patch
-                };
-
-                let entry = bump_by_pkg
-                    .entry(dep_name.clone())
-                    .or_insert(dependent_bump);
-                // If already present, keep the higher bump
-                let raised = *entry < dependent_bump;
-                if raised {
-                    *entry = dependent_bump;
-                }
-                // Re-queue on a raise, not only on first sight: a package popped before
-                // its bump grew would otherwise never carry the higher level onward.
-                let first_sight = seen.insert(dep_name.clone());
-                if raised || first_sight {
+                // A dependent gets a patch, in a group or not: groups share the levels
+                // their own members reach, never the level of a package outside them.
+                bump_by_pkg.entry(dep_name.clone()).or_insert(Bump::Patch);
+                if seen.insert(dep_name.clone()) {
                     queue.push(dep_name.clone());
                 }
             }
@@ -2114,6 +2117,21 @@ fn prepare_release_plan(
                 direct_targets,
             )?;
             releases.push((identifier.clone(), old, newv));
+        }
+    }
+
+    // A mirror shares its parent's level through their group, but takes its exact version.
+    let parents = mirror_parents(ws, config)?;
+    let new_version_by_id: BTreeMap<String, String> = releases
+        .iter()
+        .map(|(identifier, _, newv)| (identifier.clone(), newv.clone()))
+        .collect();
+    for (identifier, _, newv) in &mut releases {
+        if let Some(parent_version) = parents
+            .get(identifier)
+            .and_then(|parent| new_version_by_id.get(parent))
+        {
+            newv.clone_from(parent_version);
         }
     }
 
@@ -2314,19 +2332,11 @@ fn apply_releases(
         .map(|(name, old, new)| (name.clone(), (old.clone(), new.clone())))
         .collect();
 
-    let mut new_version_by_name: BTreeMap<String, String> = BTreeMap::new();
-    for (identifier, _old, newv) in releases {
-        if let Some(info) = by_id.get(identifier) {
-            new_version_by_name.insert(info.name.clone(), newv.clone());
-        }
-    }
-
-    // Build per-ecosystem member name sets to avoid cross-ecosystem version leakage
-    let names_by_kind: BTreeMap<_, BTreeSet<&str>> =
-        ws.members.iter().fold(BTreeMap::new(), |mut acc, m| {
-            acc.entry(m.kind).or_default().insert(m.name.as_str());
-            acc
-        });
+    let new_version_by_id: BTreeMap<String, String> = releases_map
+        .iter()
+        .map(|(identifier, (_, new))| (identifier.clone(), new.clone()))
+        .collect();
+    let versions_by_kind = PackageAdapter::versions_by_kind(ws, &new_version_by_id);
 
     // Use unified function to detect all dependency explanations
     let dependency_explanations =
@@ -2340,6 +2350,11 @@ fn apply_releases(
             .extend(explanations);
     }
 
+    for (mirror, parent) in mirror_parents(ws, cfg)? {
+        let parent_messages = messages_by_pkg.get(&parent).cloned().unwrap_or_default();
+        messages_by_pkg.insert(mirror, parent_messages);
+    }
+
     let release_date_display = compute_release_date_display(cfg)?;
 
     for (name, old, newv) in releases {
@@ -2350,18 +2365,11 @@ fn apply_releases(
         let manifest_path = adapter.manifest_path(&info.path);
         let text = fs::read_to_string(&manifest_path)?;
 
-        let ecosystem_names = names_by_kind.get(&info.kind);
-        let filtered_versions: BTreeMap<String, String> = new_version_by_name
-            .iter()
-            .filter(|(name, _)| ecosystem_names.is_some_and(|names| names.contains(name.as_str())))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
         let (updated, _dep_updates) = adapter.update_manifest_versions(
             &manifest_path,
             &text,
             Some(newv.as_str()),
-            &filtered_versions,
+            &versions_by_kind[&info.kind],
         )?;
         fs::write(&manifest_path, updated)?;
 
@@ -2377,11 +2385,7 @@ fn apply_releases(
         )?;
     }
 
-    let new_version_by_id: BTreeMap<String, String> = releases_map
-        .iter()
-        .map(|(identifier, (_, new))| (identifier.clone(), new.clone()))
-        .collect();
-    PackageAdapter::finalize_workspace_roots(ws, &new_version_by_name, &new_version_by_id)?;
+    PackageAdapter::finalize_workspace_roots(ws, &new_version_by_id)?;
 
     Ok(())
 }
@@ -2945,9 +2949,9 @@ fn update_changelog(
     Ok(())
 }
 
-/// Validate fixed dependencies configuration against the workspace
-fn validate_fixed_dependencies(config: &Config, workspace: &Workspace) -> Result<()> {
+fn validate_package_groups(config: &Config, workspace: &Workspace) -> Result<()> {
     resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?;
+    validate_mirrors(workspace, config)?;
     Ok(())
 }
 

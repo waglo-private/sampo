@@ -5,14 +5,16 @@ pub mod maven;
 pub mod npm;
 pub mod packagist;
 pub mod pypi;
+mod registry;
 pub mod rubygems;
 pub(crate) mod scan;
 
-use crate::errors::{Result, WorkspaceError};
+use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::types::{ConstraintCheckResult, PackageInfo, PackageKind, Workspace};
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
 /// Whether the publish spawned a command at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,11 +206,21 @@ impl PackageAdapter {
         match self {
             Self::Cargo => cargo::publish_dry_run(workspace_root, packages, extra_args),
             Self::Npm => npm::publish_dry_run(packages, false, extra_args),
-            Self::Hex => hex::publish_dry_run(packages, extra_args),
-            Self::PyPI => pypi::publish_dry_run(packages, extra_args),
-            Self::Packagist => packagist::publish_dry_run(packages, extra_args),
-            Self::Maven => maven::publish_dry_run(packages, extra_args),
-            Self::RubyGems => rubygems::publish_dry_run(packages, extra_args),
+            Self::Hex => dry_run_each(packages, |manifest| {
+                hex::HexAdapter.publish(manifest, true, extra_args)
+            }),
+            Self::PyPI => dry_run_each(packages, |manifest| {
+                pypi::PyPIAdapter.publish(manifest, true, extra_args)
+            }),
+            Self::Packagist => dry_run_each(packages, |manifest| {
+                packagist::PackagistAdapter.publish(manifest, true, extra_args)
+            }),
+            Self::Maven => dry_run_each(packages, |manifest| {
+                maven::MavenAdapter.publish(manifest, true, extra_args)
+            }),
+            Self::RubyGems => dry_run_each(packages, |manifest| {
+                rubygems::RubyGemsAdapter.publish(manifest, true, extra_args)
+            }),
         }
     }
 
@@ -327,8 +339,26 @@ impl PackageAdapter {
         }
     }
 
+    /// Group the planned versions by ecosystem and key them by package name, so a package
+    /// never takes the version of a same-named package of another ecosystem.
+    pub(crate) fn versions_by_kind(
+        workspace: &Workspace,
+        new_version_by_id: &BTreeMap<String, String>,
+    ) -> BTreeMap<PackageKind, BTreeMap<String, String>> {
+        let mut versions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for pkg in &workspace.members {
+            if let Some(version) = new_version_by_id.get(pkg.canonical_identifier()) {
+                versions
+                    .entry(pkg.kind)
+                    .or_default()
+                    .insert(pkg.name.clone(), version.clone());
+            }
+        }
+        versions
+    }
+
     /// Finalize manifests that carry inherited versions after all member manifests have
-    /// been updated.
+    /// been updated. `new_version_by_id` is keyed by canonical package identifier.
     ///
     /// Cargo detects which members inherit their version, validates they resolve to the
     /// same version, and updates the workspace root manifest accordingly. Maven keeps the
@@ -337,40 +367,18 @@ impl PackageAdapter {
     /// reference, by identifier, so a same-named package of another ecosystem is left alone.
     pub fn finalize_workspace_roots(
         workspace: &Workspace,
-        new_version_by_name: &BTreeMap<String, String>,
         new_version_by_id: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let has_cargo = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::Cargo);
-
-        if has_cargo {
-            cargo::finalize_workspace_root(
-                &workspace.root,
-                &workspace.members,
-                new_version_by_name,
-            )?;
+        let versions = Self::versions_by_kind(workspace, new_version_by_id);
+        if let Some(cargo_versions) = versions.get(&PackageKind::Cargo) {
+            cargo::finalize_workspace_root(&workspace.root, &workspace.members, cargo_versions)?;
         }
-
-        let has_maven = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::Maven);
-
-        if has_maven {
-            maven::finalize_inherited_references(&workspace.members, new_version_by_name)?;
+        if let Some(maven_versions) = versions.get(&PackageKind::Maven) {
+            maven::finalize_inherited_references(&workspace.members, maven_versions)?;
         }
-
-        let has_rubygems = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::RubyGems);
-
-        if has_rubygems {
+        if versions.contains_key(&PackageKind::RubyGems) {
             rubygems::finalize_version_files(&workspace.members, new_version_by_id)?;
         }
-
         Ok(())
     }
 
@@ -396,6 +404,15 @@ impl PackageAdapter {
         workspace: &Workspace,
         new_version_by_id: &BTreeMap<String, String>,
     ) -> Result<()> {
+        let has_cargo = workspace
+            .members
+            .iter()
+            .any(|pkg| pkg.kind == PackageKind::Cargo);
+
+        if has_cargo {
+            cargo::validate_release_plan(&workspace.members, new_version_by_id)?;
+        }
+
         let has_maven = workspace
             .members
             .iter()
@@ -486,7 +503,7 @@ pub(crate) fn require_on_path(program: &str) -> Result<()> {
     if crate::process::is_on_path(program) {
         Ok(())
     } else {
-        Err(crate::errors::SampoError::Release(format!(
+        Err(SampoError::Release(format!(
             "{program} not found in PATH; install it to regenerate the lockfile, \
              or delete the lockfile to opt out of regeneration"
         )))
@@ -518,6 +535,105 @@ pub(crate) fn wants_dry_run(dry_run: bool, extra_args: &[String]) -> bool {
             })
 }
 
+/// Resolves `.` and `..` components without touching the filesystem, so two spellings of
+/// one directory compare equal.
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop only normal components, so a path cannot climb above its root.
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(component),
+        }
+    }
+    out
+}
+
+/// Computes the byte span of a `RawValue` within the JSON source it was parsed from.
+pub(crate) fn raw_span(raw: &RawValue, source: &str) -> Result<(usize, usize)> {
+    let slice = raw.get();
+    let start = slice
+        .as_ptr()
+        .addr()
+        .checked_sub(source.as_ptr().addr())
+        .ok_or_else(|| {
+            SampoError::Release(
+                "internal error: RawValue is not derived from the provided JSON source".into(),
+            )
+        })?;
+    let end = start + slice.len();
+    if end > source.len() {
+        return Err(SampoError::Release(
+            "internal error: RawValue span exceeds JSON source bounds".into(),
+        ));
+    }
+    Ok((start, end))
+}
+
+/// Heuristic: a constraint contains a pre-release tag when a digit is followed by `-`
+/// then an alphanumeric character (e.g. `1.0.0-beta`), excluding hyphen-range separators
+/// which always have surrounding spaces.
+pub(crate) fn constraint_contains_prerelease(constraint: &str) -> bool {
+    let bytes = constraint.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'-' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_alphanumeric()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps a command that could not start to `on_missing` when its program is not installed.
+pub(crate) fn spawn_error(
+    err: std::io::Error,
+    on_missing: impl FnOnce() -> SampoError,
+) -> SampoError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        on_missing()
+    } else {
+        SampoError::Io(err)
+    }
+}
+
+pub(crate) fn run_logged(
+    cmd: &mut Command,
+    on_missing: impl FnOnce() -> SampoError,
+) -> Result<ExitStatus> {
+    println!("Running: {}", format_command_display(cmd));
+    cmd.status().map_err(|err| spawn_error(err, on_missing))
+}
+
+pub(crate) fn dry_run_error(package: &PackageInfo, err: SampoError) -> SampoError {
+    match err {
+        SampoError::Publish(message) => SampoError::Publish(format!(
+            "Dry-run publish failed for {}: {}",
+            package.display_name(true),
+            message
+        )),
+        other => other,
+    }
+}
+
+/// Each package gets its own dry run, so the list of packages it could not validate is empty.
+fn dry_run_each(
+    packages: &[(&PackageInfo, &Path)],
+    publish: impl Fn(&Path) -> Result<()>,
+) -> Result<Vec<String>> {
+    for (package, manifest) in packages {
+        publish(manifest).map_err(|err| dry_run_error(package, err))?;
+    }
+    Ok(Vec::new())
+}
+
 /// Formats a command as a `program arg1 arg2` string for logging.
 pub(crate) fn format_command_display(cmd: &Command) -> String {
     let mut text = cmd.get_program().to_string_lossy().into_owned();
@@ -530,8 +646,27 @@ pub(crate) fn format_command_display(cmd: &Command) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_command_display, has_flag, wants_dry_run};
+    use super::{format_command_display, has_flag, normalize_path, wants_dry_run};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    #[test]
+    fn normalize_path_collapses_segments() {
+        let input = Path::new("/a/b/../c/./d");
+        let expected = PathBuf::from("/a/c/d");
+        assert_eq!(normalize_path(input), expected);
+    }
+
+    #[test]
+    fn normalize_path_prevents_escaping_root() {
+        let input = Path::new("/a/../..");
+        let expected = PathBuf::from("/");
+        assert_eq!(normalize_path(input), expected);
+
+        let input = Path::new("a/../..");
+        let expected = PathBuf::from("");
+        assert_eq!(normalize_path(input), expected);
+    }
 
     #[test]
     fn has_flag_matches_long_flags_with_optional_value() {

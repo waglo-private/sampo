@@ -8,9 +8,10 @@ tag_format = "{ecosystem}-{package_name}-v{version}"
 automatic_entries = "collapse"
 
 [packages]
-fixed = [[
+fixed = [["cargo/sampo", "npm/@waglo-private/sampo"]]
+linked = [["cargo/sampo", "cargo/sampo-core"]]
+mirrored = [[
   "cargo/sampo",
-  "npm/@waglo-private/sampo",
   "npm/@waglo-private/sampo-linux-x64",
   "npm/@waglo-private/sampo-linux-arm64",
   "npm/@waglo-private/sampo-darwin-x64",

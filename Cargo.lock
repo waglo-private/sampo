@@ -2158,7 +2158,6 @@ dependencies = [
  "dirs",
  "rand",
  "reqwest",
- "rustc-hash",
  "sampo-core",
  "self_update",
  "semver",
@@ -2183,6 +2182,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2216,7 +2216,6 @@ version = "0.4.21"
 dependencies = [
  "axum",
  "hmac",
- "http",
  "jsonwebtoken",
  "octocrab",
  "reqwest",

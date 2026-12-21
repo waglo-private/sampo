@@ -10,3 +10,4 @@ codeql-db/
 
 # Local pull request draft
 /PR.md
+packages/sampo-*/bin/

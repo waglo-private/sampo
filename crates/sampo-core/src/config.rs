@@ -1,7 +1,6 @@
 use crate::errors::SampoError;
 use crate::tag_template::TagTemplate;
 use crate::types::PackageKind;
-use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -65,6 +64,222 @@ impl PackageSelection {
     }
 }
 
+/// One `[[distribute.<channel>]]` table, whose errors name its place in the file.
+struct DistributeEntry<'a> {
+    table: &'a toml::value::Table,
+    context: String,
+}
+
+impl DistributeEntry<'_> {
+    fn string(&self, key: &str) -> Result<Option<String>, SampoError> {
+        match self.table.get(key) {
+            None => Ok(None),
+            Some(value) => match value.as_str().map(str::trim) {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(SampoError::Config(format!(
+                    "{}: {key} must be a non-empty string",
+                    self.context
+                ))),
+            },
+        }
+    }
+
+    fn required(&self, key: &str) -> Result<String, SampoError> {
+        self.string(key)?
+            .ok_or_else(|| SampoError::Config(format!("{}: {key} is required", self.context)))
+    }
+
+    fn strings(&self, key: &str) -> Result<Vec<String>, SampoError> {
+        match self.table.get(key) {
+            None => Ok(Vec::new()),
+            Some(value) => value
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    SampoError::Config(format!(
+                        "{}: {key} must be a non-empty array of strings",
+                        self.context
+                    ))
+                }),
+        }
+    }
+}
+
+trait DistributeChannel: Sized {
+    const NAME: &'static str;
+    const KEYS: &'static [&'static str];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError>;
+
+    fn entries(distribute: &toml::value::Table) -> Result<Vec<Self>, SampoError> {
+        let name = Self::NAME;
+        let entries = match distribute.get(name) {
+            None => return Ok(Vec::new()),
+            Some(toml::Value::Array(entries)) => entries,
+            Some(_) => {
+                return Err(SampoError::Config(format!(
+                    "distribute.{name} must be an array of tables: write [[distribute.{name}]], not [distribute.{name}]"
+                )));
+            }
+        };
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let context = format!("distribute.{name} entry {}", index + 1);
+                let table = entry.as_table().ok_or_else(|| {
+                    SampoError::Config(format!(
+                        "{context} must be a table, as [[distribute.{name}]]"
+                    ))
+                })?;
+                if let Some(unknown) = table.keys().find(|key| !Self::KEYS.contains(&key.as_str()))
+                {
+                    return Err(SampoError::Config(format!(
+                        "{context}: unknown key '{unknown}' (expected one of: {})",
+                        Self::KEYS.join(", ")
+                    )));
+                }
+                Self::parse(&DistributeEntry { table, context })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomebrewTap {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    /// `owner/repo` on GitHub, or any git URL.
+    pub tap: String,
+    /// Formula name, the package name by default.
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    /// Executables the archives hold, the package name by default.
+    pub binaries: Vec<String>,
+}
+
+impl DistributeChannel for HomebrewTap {
+    const NAME: &'static str = "homebrew";
+    const KEYS: &'static [&'static str] = &[
+        "package",
+        "tap",
+        "name",
+        "description",
+        "homepage",
+        "license",
+        "binaries",
+    ];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+        Ok(Self {
+            package: entry.string("package")?,
+            tap: entry.required("tap")?,
+            name: entry.string("name")?,
+            description: entry.string("description")?,
+            homepage: entry.string("homepage")?,
+            license: entry.string("license")?,
+            binaries: entry.strings("binaries")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurPackage {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    /// AUR package name, `<package>-bin` by default.
+    pub name: Option<String>,
+    /// Git URL of the package repository, the AUR's by default.
+    pub repository: Option<String>,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    /// Executables the archives hold, the package name by default.
+    pub binaries: Vec<String>,
+}
+
+impl DistributeChannel for AurPackage {
+    const NAME: &'static str = "aur";
+    const KEYS: &'static [&'static str] = &[
+        "package",
+        "name",
+        "repository",
+        "description",
+        "homepage",
+        "license",
+        "binaries",
+    ];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+        Ok(Self {
+            package: entry.string("package")?,
+            name: entry.string("name")?,
+            repository: entry.string("repository")?,
+            description: entry.string("description")?,
+            homepage: entry.string("homepage")?,
+            license: entry.string("license")?,
+            binaries: entry.strings("binaries")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Bucket {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    pub bucket: String,
+    /// Key prefix the release tags go under, none by default.
+    pub prefix: Option<String>,
+    /// URL of an S3-compatible store, the AWS CLI's own by default.
+    pub endpoint: Option<String>,
+}
+
+impl DistributeChannel for S3Bucket {
+    const NAME: &'static str = "s3";
+    const KEYS: &'static [&'static str] = &["package", "bucket", "prefix", "endpoint"];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+        Ok(Self {
+            package: entry.string("package")?,
+            bucket: entry.required("bucket")?,
+            prefix: entry.string("prefix")?,
+            endpoint: entry.string("endpoint")?,
+        })
+    }
+}
+
+type DistributeChannels = (Vec<HomebrewTap>, Vec<AurPackage>, Vec<S3Bucket>);
+
+fn parse_distribute(value: Option<&toml::Value>) -> Result<DistributeChannels, SampoError> {
+    let Some(value) = value else {
+        return Ok(DistributeChannels::default());
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| SampoError::Config("distribute must be a table".into()))?;
+    let channels = [HomebrewTap::NAME, AurPackage::NAME, S3Bucket::NAME];
+    if let Some(unknown) = table.keys().find(|key| !channels.contains(&key.as_str())) {
+        return Err(SampoError::Config(format!(
+            "distribute.{unknown} is not a distribution channel (expected one of: {})",
+            channels.join(", ")
+        )));
+    }
+
+    Ok((
+        HomebrewTap::entries(table)?,
+        AurPackage::entries(table)?,
+        S3Bucket::entries(table)?,
+    ))
+}
+
 /// Configuration for Sampo
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -83,6 +298,8 @@ pub struct Config {
     pub changesets_tags: Vec<String>,
     pub fixed_dependencies: Vec<Vec<String>>,
     pub linked_dependencies: Vec<Vec<String>>,
+    /// Parent first, then the packages that carry its version.
+    pub mirrored_dependencies: Vec<Vec<String>>,
     pub bump_dependents: BumpDependents,
     pub ignore_unpublished: bool,
     pub ignore: Vec<String>,
@@ -97,6 +314,9 @@ pub struct Config {
     pub git_tag_unpublished: PackageSelection,
     /// Which npm packages `sampo publish` stages for approval.
     pub npm_stage: PackageSelection,
+    pub distribute_homebrew: Vec<HomebrewTap>,
+    pub distribute_aur: Vec<AurPackage>,
+    pub distribute_s3: Vec<S3Bucket>,
 }
 
 impl Default for Config {
@@ -114,6 +334,7 @@ impl Default for Config {
             changesets_tags: Vec::new(),
             fixed_dependencies: Vec::new(),
             linked_dependencies: Vec::new(),
+            mirrored_dependencies: Vec::new(),
             bump_dependents: BumpDependents::default(),
             ignore_unpublished: false,
             ignore: Vec::new(),
@@ -124,11 +345,20 @@ impl Default for Config {
             git_short_tags_format: TagTemplate::from_static(DEFAULT_SHORT_TAGS_FORMAT),
             git_tag_unpublished: PackageSelection::All,
             npm_stage: PackageSelection::Never,
+            distribute_homebrew: Vec::new(),
+            distribute_aur: Vec::new(),
+            distribute_s3: Vec::new(),
         }
     }
 }
 
 impl Config {
+    pub fn distributes(&self) -> bool {
+        !(self.distribute_homebrew.is_empty()
+            && self.distribute_aur.is_empty()
+            && self.distribute_s3.is_empty())
+    }
+
     /// Load configuration from .sampo/config.toml
     pub fn load(root: &Path) -> Result<Self, SampoError> {
         let base = root.join(".sampo");
@@ -225,67 +455,11 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let fixed_dependencies = value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("fixed"))
-            .and_then(|v| v.as_array())
-            .map(|outer_arr| -> Result<Vec<Vec<String>>, String> {
-                // Check if all elements are arrays (groups format)
-                let all_arrays = outer_arr.iter().all(|item| item.is_array());
-                let any_arrays = outer_arr.iter().any(|item| item.is_array());
+        let packages_table = value.get("packages").and_then(|v| v.as_table());
 
-                if !all_arrays {
-                    if any_arrays {
-                        // Mixed format
-                        let non_array = outer_arr.iter().find(|item| !item.is_array()).unwrap();
-                        return Err(format!(
-                            "packages.fixed must be an array of arrays, found mixed format with: {}. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]",
-                            non_array
-                        ));
-                    } else {
-                        // All strings (flat format)
-                        return Err(
-                            "packages.fixed must be an array of arrays. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]".to_string()
-                        );
-                    }
-                }
+        let fixed_dependencies = parse_groups(packages_table, "fixed")?;
 
-                let groups: Vec<Vec<String>> = outer_arr.iter()
-                    .filter_map(|inner| inner.as_array())
-                    .map(|inner_arr| {
-                        inner_arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .collect()
-                    })
-                    .collect();
-
-                // Check for overlapping groups
-                let mut seen_packages = FxHashSet::default();
-                for group in &groups {
-                    for package in group {
-                        if seen_packages.contains(package) {
-                            return Err(format!(
-                                "Package '{}' appears in multiple fixed dependency groups. Each package can only belong to one group.",
-                                package
-                            ));
-                        }
-                        seen_packages.insert(package.clone());
-                    }
-                }
-
-                Ok(groups)
-            })
-            .transpose()
-            .map_err(SampoError::Config)?
-            .unwrap_or_default();
-
-        let bump_dependents = match value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("bump_dependents"))
-        {
+        let bump_dependents = match packages_table.and_then(|t| t.get("bump_dependents")) {
             Some(value) => match value.as_str() {
                 Some("always") => BumpDependents::Always,
                 Some("out-of-range") => BumpDependents::OutOfRange,
@@ -298,16 +472,12 @@ impl Config {
             None => BumpDependents::default(),
         };
 
-        let ignore_unpublished = value
-            .get("packages")
-            .and_then(|v| v.as_table())
+        let ignore_unpublished = packages_table
             .and_then(|t| t.get("ignore_unpublished"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let ignore = value
-            .get("packages")
-            .and_then(|v| v.as_table())
+        let ignore = packages_table
             .and_then(|t| t.get("ignore"))
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -318,80 +488,8 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let linked_dependencies = value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("linked"))
-            .and_then(|v| v.as_array())
-            .map(|outer_arr| -> Result<Vec<Vec<String>>, String> {
-                // Check if all elements are arrays (groups format)
-                let all_arrays = outer_arr.iter().all(|item| item.is_array());
-                let any_arrays = outer_arr.iter().any(|item| item.is_array());
-
-                if !all_arrays {
-                    if any_arrays {
-                        // Mixed format
-                        let non_array = outer_arr.iter().find(|item| !item.is_array()).unwrap();
-                        return Err(format!(
-                            "packages.linked must be an array of arrays, found mixed format with: {}. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]",
-                            non_array
-                        ));
-                    } else {
-                        // All strings (flat format)
-                        return Err(
-                            "packages.linked must be an array of arrays. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]".to_string()
-                        );
-                    }
-                }
-
-                let groups: Vec<Vec<String>> = outer_arr.iter()
-                    .filter_map(|inner| inner.as_array())
-                    .map(|inner_arr| {
-                        inner_arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .collect()
-                    })
-                    .collect();
-
-                // Check for overlapping groups within linked_dependencies
-                let mut seen_packages = FxHashSet::default();
-                for group in &groups {
-                    for package in group {
-                        if seen_packages.contains(package) {
-                            return Err(format!(
-                                "Package '{}' appears in multiple linked dependency groups. Each package can only belong to one group.",
-                                package
-                            ));
-                        }
-                        seen_packages.insert(package.clone());
-                    }
-                }
-
-                Ok(groups)
-            })
-            .transpose()
-            .map_err(SampoError::Config)?
-            .unwrap_or_default();
-
-        // Check for overlapping packages between fixed and linked dependencies
-        let mut all_fixed_packages = FxHashSet::default();
-        for group in &fixed_dependencies {
-            for package in group {
-                all_fixed_packages.insert(package.clone());
-            }
-        }
-
-        for group in &linked_dependencies {
-            for package in group {
-                if all_fixed_packages.contains(package) {
-                    return Err(SampoError::Config(format!(
-                        "Package '{}' cannot appear in both packages.fixed and packages.linked",
-                        package
-                    )));
-                }
-            }
-        }
+        let linked_dependencies = parse_groups(packages_table, "linked")?;
+        let mirrored_dependencies = parse_groups(packages_table, "mirrored")?;
 
         let git_table = value.get("git").and_then(|v| v.as_table());
 
@@ -449,13 +547,13 @@ impl Config {
         )?;
 
         let npm_stage = PackageSelection::parse(
-            value
-                .get("packages")
-                .and_then(|v| v.as_table())
-                .and_then(|t| t.get("npm_stage")),
+            packages_table.and_then(|t| t.get("npm_stage")),
             "packages.npm_stage",
             PackageSelection::Never,
         )?;
+
+        let (distribute_homebrew, distribute_aur, distribute_s3) =
+            parse_distribute(value.get("distribute"))?;
 
         Ok(Self {
             version,
@@ -470,6 +568,7 @@ impl Config {
             changesets_tags,
             fixed_dependencies,
             linked_dependencies,
+            mirrored_dependencies,
             bump_dependents,
             ignore_unpublished,
             ignore,
@@ -480,6 +579,9 @@ impl Config {
             git_short_tags_format,
             git_tag_unpublished,
             npm_stage,
+            distribute_homebrew,
+            distribute_aur,
+            distribute_s3,
         })
     }
 
@@ -558,6 +660,38 @@ impl Config {
 
         None
     }
+}
+
+/// Parses `packages.<key>`, a list of package groups where a package sits in at most one.
+fn parse_groups(packages: Option<&toml::Table>, key: &str) -> Result<Vec<Vec<String>>, SampoError> {
+    const HINT: &str = "Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]";
+
+    let Some(outer) = packages.and_then(|t| t.get(key)).and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    if let Some(non_array) = outer.iter().find(|item| !item.is_array()) {
+        let message = if outer.iter().any(|item| item.is_array()) {
+            format!(
+                "packages.{key} must be an array of arrays, found mixed format with: {non_array}. {HINT}"
+            )
+        } else {
+            format!("packages.{key} must be an array of arrays. {HINT}")
+        };
+        return Err(SampoError::Config(message));
+    }
+
+    Ok(outer
+        .iter()
+        .filter_map(|inner| inner.as_array())
+        .map(|inner| {
+            inner
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -773,6 +907,23 @@ mod tests {
     }
 
     #[test]
+    fn reads_mirrored_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(
+            temp.path().join(".sampo/config.toml"),
+            "[packages]\nmirrored = [[\"cargo/cli\", \"npm/cli-linux\"]]\n",
+        )
+        .unwrap();
+
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(
+            config.mirrored_dependencies,
+            vec![vec!["cargo/cli".to_string(), "npm/cli-linux".to_string()]]
+        );
+    }
+
+    #[test]
     fn reads_ignore_unpublished_and_ignore_list() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
@@ -925,22 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlapping_groups() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
-        fs::write(
-            temp.path().join(".sampo/config.toml"),
-            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\n",
-        )
-        .unwrap();
-
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(error_msg.contains("Package 'pkg-b' appears in multiple fixed dependency groups"));
-    }
-
-    #[test]
     fn reads_linked_dependencies() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
@@ -989,39 +1124,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlapping_linked_groups() {
+    fn allows_overlapping_groups() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
         fs::write(
             temp.path().join(".sampo/config.toml"),
-            "[packages]\nlinked = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\n",
+            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\nlinked = [[\"pkg-b\", \"pkg-d\"], [\"pkg-d\", \"pkg-e\"]]\n",
         )
         .unwrap();
 
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(error_msg.contains("Package 'pkg-b' appears in multiple linked dependency groups"));
-    }
-
-    #[test]
-    fn rejects_packages_in_both_fixed_and_linked() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
-        fs::write(
-            temp.path().join(".sampo/config.toml"),
-            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"]]\nlinked = [[\"pkg-b\", \"pkg-c\"]]\n",
-        )
-        .unwrap();
-
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(
-            error_msg.contains(
-                "Package 'pkg-b' cannot appear in both packages.fixed and packages.linked"
-            )
-        );
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(config.fixed_dependencies.len(), 2);
+        assert_eq!(config.linked_dependencies.len(), 2);
     }
 
     #[test]
@@ -1335,5 +1449,206 @@ mod tests {
         );
         // Legacy-shape tags are rejected once the user opts into the disambiguating template.
         assert_eq!(config.parse_tag("my-package-v1.2.3"), None);
+    }
+
+    fn load_config(text: &str) -> Result<Config, SampoError> {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(temp.path().join(".sampo/config.toml"), text).unwrap();
+        Config::load(temp.path())
+    }
+
+    #[test]
+    fn reads_homebrew_taps() {
+        let config = load_config(
+            "[[distribute.homebrew]]
+tap = \"bruits/homebrew-tap\"
+
+\
+             [[distribute.homebrew]]
+package = \"cargo/sampo\"
+tap = \"https://example.com/tap.git\"
+\
+             name = \"sampo-cli\"
+description = \"Automate releases\"
+homepage = \"https://example.com\"
+\
+             license = \"MIT\"
+binaries = [\"sampo\", \"cargo-sampo\"]
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.distribute_homebrew,
+            [
+                HomebrewTap {
+                    package: None,
+                    tap: "bruits/homebrew-tap".to_string(),
+                    name: None,
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    binaries: Vec::new(),
+                },
+                HomebrewTap {
+                    package: Some("cargo/sampo".to_string()),
+                    tap: "https://example.com/tap.git".to_string(),
+                    name: Some("sampo-cli".to_string()),
+                    description: Some("Automate releases".to_string()),
+                    homepage: Some("https://example.com".to_string()),
+                    license: Some("MIT".to_string()),
+                    binaries: vec!["sampo".to_string(), "cargo-sampo".to_string()],
+                },
+            ]
+        );
+        assert!(
+            load_config(
+                "[git]
+"
+            )
+            .unwrap()
+            .distribute_homebrew
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn reads_aur_packages_and_s3_buckets() {
+        let config = load_config(
+            "[[distribute.aur]]
+
+[[distribute.aur]]
+package = \"cargo/sampo\"
+name = \"sampo-cli-bin\"
+repository = \"ssh://git@example.com/sampo.git\"
+description = \"Automate releases\"
+homepage = \"https://example.com\"
+license = \"MIT\"
+binaries = [\"sampo\"]
+
+[[distribute.s3]]
+bucket = \"releases\"
+
+[[distribute.s3]]
+package = \"cargo/sampo\"
+bucket = \"releases\"
+prefix = \"sampo\"
+endpoint = \"https://example.com\"
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.distribute_aur,
+            [
+                AurPackage {
+                    package: None,
+                    name: None,
+                    repository: None,
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    binaries: Vec::new(),
+                },
+                AurPackage {
+                    package: Some("cargo/sampo".to_string()),
+                    name: Some("sampo-cli-bin".to_string()),
+                    repository: Some("ssh://git@example.com/sampo.git".to_string()),
+                    description: Some("Automate releases".to_string()),
+                    homepage: Some("https://example.com".to_string()),
+                    license: Some("MIT".to_string()),
+                    binaries: vec!["sampo".to_string()],
+                },
+            ]
+        );
+        assert_eq!(
+            config.distribute_s3,
+            [
+                S3Bucket {
+                    package: None,
+                    bucket: "releases".to_string(),
+                    prefix: None,
+                    endpoint: None,
+                },
+                S3Bucket {
+                    package: Some("cargo/sampo".to_string()),
+                    bucket: "releases".to_string(),
+                    prefix: Some("sampo".to_string()),
+                    endpoint: Some("https://example.com".to_string()),
+                },
+            ]
+        );
+        assert!(config.distribute_homebrew.is_empty());
+    }
+
+    #[test]
+    fn rejects_distribute_entries_that_would_be_silently_ignored() {
+        let cases = [
+            (
+                "[distribute.aur]
+name = \"a-bin\"
+",
+                "distribute.aur must be an array of tables: write [[distribute.aur]]",
+            ),
+            (
+                "[[distribute.aur]]
+tap = \"a/b\"
+",
+                "distribute.aur entry 1: unknown key 'tap'",
+            ),
+            (
+                "[[distribute.s3]]
+prefix = \"a\"
+",
+                "distribute.s3 entry 1: bucket is required",
+            ),
+            (
+                "[distribute.homebrew]
+tap = \"a/b\"
+",
+                "distribute.homebrew must be an array of tables: write [[distribute.homebrew]]",
+            ),
+            (
+                "[[distribute.hombrew]]
+tap = \"a/b\"
+",
+                "distribute.hombrew is not a distribution channel (expected one of: homebrew, aur, s3)",
+            ),
+            (
+                "[[distribute.homebrew]]
+package = \"a\"
+",
+                "distribute.homebrew entry 1: tap is required",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+
+[[distribute.homebrew]]
+tap = \"a/b\"
+binary = \"a\"
+",
+                "distribute.homebrew entry 2: unknown key 'binary'",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+name = 1
+",
+                "distribute.homebrew entry 1: name must be a non-empty string",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+binaries = \"a\"
+",
+                "distribute.homebrew entry 1: binaries must be a non-empty array of strings",
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = load_config(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }

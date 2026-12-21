@@ -13,6 +13,7 @@ By default, the action runs in `auto` mode:
 - When changesets exist on the current release branch (see the `[git]` configuration), it prepares or refreshes that branch's release PR.
 - When the release plan targets pre-release versions, it also prepares a stabilize PR that exits pre-release mode and lines up the stable release for the same set of changesets.
 - When that PR is merged, it publishes your packages, creates tags, and can open GitHub Releases/Discussions. Can also mark Github Releases as « pre-release » for pre-releases branches.
+- When your configuration has a `[distribute]` section, it then sends the binaries of each GitHub Release to the channels the section lists, such as a Homebrew tap (see [Distributing binaries](#distributing-binaries)).
 
 ```yaml
 name: Release & Publish
@@ -60,7 +61,7 @@ jobs:
 
 ### Creating GitHub Releases and Discussions
 
-Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets. To release only some packages, such as one app in a monorepo, set it to a comma-separated list of package names instead (e.g., `my-app`).
+Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, except a `packages.mirrored` mirror's, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets. To release only some packages, such as one app in a monorepo, set it to a comma-separated list of package names instead (e.g., `my-app`).
 
 To also open a GitHub Discussion for each release, set `open-discussion` to `true` (all packages) or a comma-separated list of package names (e.g., `sampo,sampo-github-action`). Use `discussion-category` to specify the target category.
 
@@ -83,6 +84,32 @@ Example:
       target/release/my-cli => my-cli-{{tag}}
       dist/{{crate}}-v{{version}}-*.tar.gz
 ```
+
+### Distributing binaries
+
+With a [`[distribute]` section](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#distribute-section) in `.sampo/config.toml`, the `auto` and `publish` commands send each release to its channels once its GitHub Release is complete, so set `create-github-release` and `release-assets` too. Each channel reads its credentials from the environment:
+
+```yaml
+- uses: bruits/sampo/crates/sampo-github-action@main
+  with:
+    create-github-release: true
+    release-assets: dist/{{crate}}-{{version}}-*.tar.gz
+  env:
+    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Homebrew tap
+    HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    # AUR
+    AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    # S3-compatible bucket
+    AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+    AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    AWS_DEFAULT_REGION: us-east-1
+```
+
+> [!IMPORTANT]
+> A Homebrew tap is another repository, where the workflow's `GITHUB_TOKEN` cannot push. Create a fine-grained personal access token limited to the tap, with write access to its contents, and pass it as `HOMEBREW_TAP_TOKEN`.
+
+If another step or job creates the GitHub Releases, run the action again after it with `command: distribute`, on a checkout that has its tags (`fetch-depth: 0` or `fetch-tags: true`).
 
 ### Using outputs to conditionally run steps
 
@@ -113,7 +140,7 @@ These outputs can be used to gate subsequent steps, example:
 
 The action supports the following inputs:
 
-- `command`: `auto`, `release`, or `publish` (default: `auto`).
+- `command`: `auto`, `release`, `publish`, or `distribute` (default: `auto`).
 - `dry-run`: if `true`, simulates changes without writing or publishing (default: `false`).
 - `working-directory`: path to workspace root (defaults to `GITHUB_WORKSPACE`).
 - `cargo-token`: crates.io API token for Cargo packages; when set, exported as `CARGO_REGISTRY_TOKEN`.

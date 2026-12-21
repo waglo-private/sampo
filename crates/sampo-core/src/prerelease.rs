@@ -1,12 +1,14 @@
 use crate::adapters::PackageAdapter;
+use crate::config::Config;
 use crate::discover_workspace;
 use crate::errors::{Result, SampoError};
+use crate::mirror::{mirrored_groups, validate_mirrors};
 use crate::release::{
     merge_overlapping_groups, parse_version_string, preflight_lockfile_tools, regenerate_lockfile,
     restore_prerelease_changesets,
 };
 use crate::types::{
-    PackageInfo, PackageKind, PackageSpecifier, SpecResolution, Workspace, format_ambiguity_options,
+    PackageInfo, PackageSpecifier, SpecResolution, Workspace, format_ambiguity_options,
 };
 use semver::{BuildMetadata, Prerelease};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,12 +30,12 @@ pub fn enter_prerelease(
     label: &str,
 ) -> Result<Vec<VersionChange>> {
     let workspace = discover_workspace(root)?;
-    let (changes, new_versions) = plan_entry(&workspace, packages, label)?;
-    if new_versions.is_empty() {
+    let (changes, new_version_by_id) = plan_entry(&workspace, packages, label)?;
+    if new_version_by_id.is_empty() {
         return Ok(Vec::new());
     }
 
-    apply_version_updates(&workspace, &new_versions)?;
+    apply_version_updates(&workspace, &new_version_by_id)?;
     Ok(changes)
 }
 
@@ -47,12 +49,12 @@ pub fn validate_prerelease_entry(
     packages: &[String],
     label: &str,
 ) -> Result<()> {
-    let (_, new_versions) = plan_entry(workspace, packages, label)?;
-    if new_versions.is_empty() {
+    let (_, new_version_by_id) = plan_entry(workspace, packages, label)?;
+    if new_version_by_id.is_empty() {
         return Ok(());
     }
 
-    validate_version_updates(workspace, &new_versions)
+    validate_version_updates(workspace, &new_version_by_id)
 }
 
 /// The version changes entering `label` would make, shared so entry and validation agree.
@@ -71,12 +73,12 @@ pub fn exit_prerelease(root: &Path, packages: &[String]) -> Result<Vec<VersionCh
     let workspace = discover_workspace(root)?;
     let targets = resolve_targets(&workspace, packages)?;
 
-    let (changes, new_versions) = plan_exit_updates(&targets)?;
-    if new_versions.is_empty() {
+    let (changes, new_version_by_id) = plan_exit_updates(&targets)?;
+    if new_version_by_id.is_empty() {
         return Ok(Vec::new());
     }
 
-    apply_version_updates(&workspace, &new_versions)?;
+    apply_version_updates(&workspace, &new_version_by_id)?;
     Ok(changes)
 }
 
@@ -124,6 +126,9 @@ fn resolve_targets<'a>(
         ));
     }
 
+    let config = Config::load(&workspace.root)?;
+    let parents = validate_mirrors(workspace, &config)?;
+
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut targets = Vec::new();
 
@@ -151,19 +156,26 @@ fn resolve_targets<'a>(
         };
 
         let identifier = info.canonical_identifier().to_string();
+        if let Some(parent) = parents.get(&identifier) {
+            return Err(SampoError::Prerelease(format!(
+                "Package '{identifier}' mirrors '{parent}'. Name '{parent}' instead."
+            )));
+        }
         if seen.insert(identifier) {
             targets.push(info);
         }
     }
 
     // A module whose version is inherited from another manifest cannot move on its own,
-    // so pull its whole coupling group in. Merging first keeps multi-level chains together.
-    let coupled: BTreeSet<String> =
-        merge_overlapping_groups(PackageAdapter::implicit_fixed_groups(workspace))
-            .into_iter()
-            .filter(|group| group.iter().any(|id| seen.contains(id)))
-            .flatten()
-            .collect();
+    // and a mirror carries its parent's version, so pull their whole group in. Merging
+    // first keeps multi-level chains together.
+    let mut groups = PackageAdapter::implicit_fixed_groups(workspace);
+    groups.extend(mirrored_groups(workspace, &config)?);
+    let coupled: BTreeSet<String> = merge_overlapping_groups(groups)
+        .into_iter()
+        .filter(|group| group.iter().any(|id| seen.contains(id)))
+        .flatten()
+        .collect();
 
     for info in &workspace.members {
         let identifier = info.canonical_identifier().to_string();
@@ -203,7 +215,7 @@ fn plan_enter_updates(
     prerelease: &Prerelease,
 ) -> Result<(Vec<VersionChange>, BTreeMap<String, String>)> {
     let mut changes = Vec::new();
-    let mut new_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut new_version_by_id: BTreeMap<String, String> = BTreeMap::new();
 
     for info in targets {
         let version = parse_version_string(&info.version).map_err(|err| {
@@ -225,7 +237,7 @@ fn plan_enter_updates(
             continue;
         }
 
-        new_versions.insert(info.name.clone(), new_version.clone());
+        new_version_by_id.insert(info.canonical_identifier().to_string(), new_version.clone());
         changes.push(VersionChange {
             name: info.name.clone(),
             old_version: info.version.clone(),
@@ -233,14 +245,14 @@ fn plan_enter_updates(
         });
     }
 
-    Ok((changes, new_versions))
+    Ok((changes, new_version_by_id))
 }
 
 fn plan_exit_updates(
     targets: &[&PackageInfo],
 ) -> Result<(Vec<VersionChange>, BTreeMap<String, String>)> {
     let mut changes = Vec::new();
-    let mut new_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut new_version_by_id: BTreeMap<String, String> = BTreeMap::new();
 
     for info in targets {
         let version = parse_version_string(&info.version).map_err(|err| {
@@ -263,7 +275,7 @@ fn plan_exit_updates(
             continue;
         }
 
-        new_versions.insert(info.name.clone(), new_version.clone());
+        new_version_by_id.insert(info.canonical_identifier().to_string(), new_version.clone());
         changes.push(VersionChange {
             name: info.name.clone(),
             old_version: info.version.clone(),
@@ -271,7 +283,7 @@ fn plan_exit_updates(
         });
     }
 
-    Ok((changes, new_versions))
+    Ok((changes, new_version_by_id))
 }
 
 /// `sampo pre` owns the whole run, so adapter failures surface under its own variant.
@@ -286,75 +298,32 @@ fn to_prerelease(err: SampoError) -> SampoError {
 /// time, so failing mid-loop leaves earlier ones pinning a version never published.
 fn validate_version_updates(
     workspace: &Workspace,
-    new_versions: &BTreeMap<String, String>,
+    new_version_by_id: &BTreeMap<String, String>,
 ) -> Result<()> {
-    PackageAdapter::validate_release_plan(workspace, &versions_by_id(workspace, new_versions))
-        .map_err(to_prerelease)
-}
-
-/// `sampo pre` plans by name, so a shared name is bumped in every ecosystem holding it.
-fn versions_by_id(
-    workspace: &Workspace,
-    new_versions: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    workspace
-        .members
-        .iter()
-        .filter_map(|member| {
-            new_versions
-                .get(&member.name)
-                .map(|version| (member.canonical_identifier().to_string(), version.clone()))
-        })
-        .collect()
+    PackageAdapter::validate_release_plan(workspace, new_version_by_id).map_err(to_prerelease)
 }
 
 fn apply_version_updates(
     workspace: &Workspace,
-    new_versions: &BTreeMap<String, String>,
+    new_version_by_id: &BTreeMap<String, String>,
 ) -> Result<()> {
-    validate_version_updates(workspace, new_versions)?;
+    validate_version_updates(workspace, new_version_by_id)?;
 
-    // Matched by name, like the manifest rewrite below: a shared name is bumped in every
-    // ecosystem holding it, staling each of their lockfiles.
-    let updated_kinds: BTreeSet<PackageKind> = workspace
-        .members
-        .iter()
-        .filter(|member| new_versions.contains_key(&member.name))
-        .map(|member| member.kind)
-        .collect();
-
+    let versions_by_kind = PackageAdapter::versions_by_kind(workspace, new_version_by_id);
+    let updated_kinds = versions_by_kind.keys().copied().collect();
     preflight_lockfile_tools(workspace, &updated_kinds).map_err(to_prerelease)?;
 
-    // Build per-ecosystem member name sets to avoid cross-ecosystem version leakage
-    let names_by_kind: BTreeMap<_, BTreeSet<&str>> =
-        workspace
-            .members
-            .iter()
-            .fold(BTreeMap::new(), |mut acc, m| {
-                acc.entry(m.kind).or_default().insert(m.name.as_str());
-                acc
-            });
-
     for info in &workspace.members {
+        let Some(versions) = versions_by_kind.get(&info.kind) else {
+            continue;
+        };
         let adapter = PackageAdapter::from_kind(info.kind);
         let manifest_path = adapter.manifest_path(&info.path);
         let original = fs::read_to_string(&manifest_path)?;
-        let new_pkg_version = new_versions.get(&info.name).map(|s| s.as_str());
-
-        let ecosystem_names = names_by_kind.get(&info.kind);
-        let filtered_versions: BTreeMap<String, String> = new_versions
-            .iter()
-            .filter(|(name, _)| ecosystem_names.is_some_and(|names| names.contains(name.as_str())))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let new_pkg_version = versions.get(&info.name).map(String::as_str);
 
         let (updated, _deps) = adapter
-            .update_manifest_versions(
-                &manifest_path,
-                &original,
-                new_pkg_version,
-                &filtered_versions,
-            )
+            .update_manifest_versions(&manifest_path, &original, new_pkg_version, versions)
             .map_err(to_prerelease)?;
 
         if updated != original {
@@ -362,8 +331,7 @@ fn apply_version_updates(
         }
     }
 
-    let new_version_by_id = versions_by_id(workspace, new_versions);
-    PackageAdapter::finalize_workspace_roots(workspace, new_versions, &new_version_by_id)
+    PackageAdapter::finalize_workspace_roots(workspace, new_version_by_id)
         .map_err(to_prerelease)?;
 
     regenerate_lockfile(workspace, &updated_kinds).map_err(to_prerelease)?;
@@ -569,6 +537,79 @@ mod tests {
             bar_manifest.contains("version = \"=1.2.3\""),
             "{bar_manifest}"
         );
+    }
+
+    #[test]
+    fn enter_and_exit_leave_a_same_name_package_of_another_ecosystem_alone() {
+        // Each package's own version and the pin its dependent holds, as JSON pointers.
+        let cases = [
+            (
+                "cargo/foo",
+                ("crates/foo/Cargo.toml", "/package/version"),
+                ("crates/bar/Cargo.toml", "/dependencies/foo/version"),
+                ("1.0.0", "=1.0.0"),
+                ["packages/foo/package.json", "packages/baz/package.json"],
+            ),
+            (
+                "npm/foo",
+                ("packages/foo/package.json", "/version"),
+                ("packages/baz/package.json", "/dependencies/foo"),
+                ("2.0.0", "2.0.0"),
+                ["crates/foo/Cargo.toml", "crates/bar/Cargo.toml"],
+            ),
+        ];
+        for (package, own, dependent, (version, pin), other) in cases {
+            let temp = init_workspace();
+            let root = temp.path();
+            write_manifest(&root.join("crates/foo"), "foo", "1.0.0");
+            append_dependency(&root.join("crates/bar"), "foo", "=1.0.0");
+            fs::write(
+                root.join("package.json"),
+                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            for (name, manifest) in [
+                ("foo", r#"{"name":"foo","version":"2.0.0"}"#),
+                (
+                    "baz",
+                    r#"{"name":"baz","version":"0.1.0","dependencies":{"foo":"2.0.0"}}"#,
+                ),
+            ] {
+                fs::create_dir_all(root.join("packages").join(name)).unwrap();
+                fs::write(
+                    root.join("packages").join(name).join("package.json"),
+                    manifest,
+                )
+                .unwrap();
+            }
+            let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+            let field = |(path, pointer): (&str, &str)| {
+                let manifest: serde_json::Value = if path.ends_with(".toml") {
+                    serde_json::to_value(toml::from_str::<toml::Value>(&read(path)).unwrap())
+                        .unwrap()
+                } else {
+                    serde_json::from_str(&read(path)).unwrap()
+                };
+                manifest
+                    .pointer(pointer)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            let other_before = other.map(read);
+            let package = [package.to_string()];
+
+            enter_prerelease(root, &package, "alpha").unwrap();
+            assert_eq!(field(own), format!("{version}-alpha"), "{package:?}");
+            assert_eq!(field(dependent), format!("{pin}-alpha"), "{package:?}");
+            assert_eq!(other.map(read), other_before, "entering {package:?}");
+
+            exit_prerelease(root, &package).unwrap();
+            assert_eq!(field(own), version, "{package:?}");
+            assert_eq!(field(dependent), pin, "{package:?}");
+            assert_eq!(other.map(read), other_before, "exiting {package:?}");
+        }
     }
 
     #[test]

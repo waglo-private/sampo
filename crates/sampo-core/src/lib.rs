@@ -1,11 +1,13 @@
 pub mod adapters;
 pub mod changeset;
 pub mod config;
+pub mod distribute;
 pub mod enrichment;
 pub mod errors;
 pub mod filters;
 pub mod git;
 pub mod markdown;
+pub mod mirror;
 pub mod prerelease;
 pub mod process;
 pub mod publish;
@@ -22,7 +24,10 @@ pub use changeset::{
     ChangesetInfo, load_changesets, parse_changeset, render_changeset_markdown,
     render_changeset_markdown_with_tags,
 };
-pub use config::{AutomaticEntries, BumpDependents, Config, PackageSelection};
+pub use config::{
+    AurPackage, AutomaticEntries, BumpDependents, Config, HomebrewTap, PackageSelection, S3Bucket,
+};
+pub use distribute::{DistributeOutput, check_distribute_config, run_distribute};
 pub use enrichment::{
     AcknowledgmentStyle, Acknowledgments, CommitInfo, GitHubUserInfo, detect_github_repo_slug,
     detect_github_repo_slug_with_config, enrich_changeset_message, get_commit_hash_for_path,
@@ -34,6 +39,7 @@ pub use filters::{
 };
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;
+pub use mirror::{mirror_parents, refuse_mirror_changesets, validate_mirrors};
 pub use prerelease::{
     VersionChange, enter_prerelease, exit_prerelease, restore_preserved_changesets,
     validate_prerelease_entry,
@@ -41,10 +47,11 @@ pub use prerelease::{
 pub use publish::{PublishExtraArgs, run_publish, tag_published_crate, topo_order};
 pub use release::{
     build_dependency_updates, bump_version, create_dependency_update_entry,
-    create_fixed_dependency_policy_entry, create_structural_version_coupling_entry,
-    detect_all_dependency_explanations, detect_fixed_dependency_policy_packages,
-    filter_prerelease_entries, format_dependency_updates_message, header_matches_release_version,
-    infer_bump_from_versions, run_release, run_stabilize_release,
+    create_fixed_dependency_policy_entry, create_linked_dependency_policy_entry,
+    create_structural_version_coupling_entry, detect_all_dependency_explanations,
+    detect_fixed_dependency_policy_packages, filter_prerelease_entries,
+    format_dependency_updates_message, header_matches_release_version, infer_bump_from_versions,
+    run_release, run_stabilize_release,
 };
 pub use types::{
     Bump, ChangelogCategory, ConstraintCheckResult, ConstraintViolation, DependencyUpdate,

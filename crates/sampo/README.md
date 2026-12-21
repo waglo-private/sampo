@@ -1,6 +1,10 @@
 # Sampo
 
-Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries. Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries.
+
+Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+
+Sampo can also distribute your binaries to [Homebrew](https://brew.sh) taps, the [AUR](https://aur.archlinux.org), S3-compatible buckets... And more [coming soon](https://github.com/bruits/sampo/issues/404)!
 
 **In a nutshell,** Sampo is a CLI, a GitHub App, and a GitHub Action, that automatically detects packages in your repository, and uses changesets (markdown files describing changes explicitly) to bump versions (in SemVer format), generate changelogs (human-readable files listing changes), and publish packages (to their respective registries). It's designed to be easy to opt-in and opt-out, with minimal configuration required, sensible defaults, and no assumptions/constraints on your workflow (except using SemVer).
 
@@ -124,6 +128,16 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 > [!TIP]
 > Use `--cargo-args`, `--npm-args`, `--hex-args`, `--pypi-args`, `--packagist-args`, `--maven-args`, or `--rubygems-args` to forward extra arguments to a specific ecosystem. Arguments after `--` are forwarded to all ecosystems. A package that gets `--dry-run` this way is neither published nor tagged.
 
+#### 4. Distribute binaries
+
+If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the GitHub Release of each version tag on the current commit. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+
+> [!IMPORTANT]
+> Build the archives in your own workflow, and attach them to the GitHub Release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input.
+
+> [!TIP]
+> Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.
+
 #### Pre-release versions
 
 Run `sampo pre` to manage pre-release versions for one or more packages.
@@ -170,7 +184,19 @@ ignore = [
 ]
 fixed = [["cargo/pkg-a", "cargo/pkg-b"], ["cargo/pkg-c", "cargo/pkg-d"]]
 linked = [["cargo/pkg-e", "cargo/pkg-f"], ["cargo/pkg-g", "cargo/pkg-h"]]
+mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]
 npm_stage = false
+
+[[distribute.homebrew]]
+package = "cargo/my-cli"
+tap = "owner/homebrew-tap"
+
+[[distribute.aur]]
+package = "cargo/my-cli"
+
+[[distribute.s3]]
+package = "cargo/my-cli"
+bucket = "my-releases"
 ```
 
 ### `[git]` section
@@ -226,13 +252,13 @@ npm_stage = false
 
 `release_date_timezone`: Optional timezone for the stamp. Accepts `local`, `UTC`, numeric offsets such as `+02:00`, or any IANA name (for example, `Europe/Paris`).
 
-`automatic_entries`: How to render the entries Sampo writes for packages bumped by other packages, such as "Updated dependencies" (default: `"list"`). With `"collapse"`, releases keep only their changeset entries, and consecutive releases with nothing else share one section, headed by their version range (for example, `## 1.0.1 ... 1.1.0`) and the latest release date.
+`automatic_entries`: How to render the entries Sampo writes for packages bumped by other packages, such as "Updated dependencies" (default: `"list"`). With `"collapse"`, releases keep only their changeset entries, plus the entry explaining a group raise above them (see `fixed` and `linked` below), and consecutive releases with nothing else share one section, headed by their version range (for example, `## 1.0.1 ... 1.1.0`) and the latest release date.
 
 ### `[packages]` section
 
 You can ignore certain packages, so they do not appear in the CLI commands, changesets, releases, or publishing steps. This is useful for packages that are not meant to be published or versioned, such as internal tools, examples, or documentation packages. Changesets targeting only ignored packages are left unconsumed.
 
-`ignore_unpublished`: If `true` (default: `false`), ignore every package configured as not publishable. For example, `publish = false` in `Cargo.toml` for Rust crates, `"private": true` in a workspace `package.json` for npm packages, or a `Private :: Do Not Upload` classifier in `pyproject.toml` for Python packages. By default, Sampo still tracks versioning and changelogs for those packages, and tags their releases, but will not attempt to publish them to their registries. To keep their versions and changelogs without tagging them, leave this option off and set `git.tag_unpublished` instead.
+`ignore_unpublished`: If `true` (default: `false`), ignore every package configured as not publishable. For example, `publish = false` in `Cargo.toml` for Rust crates, `"private": true` in a workspace `package.json` for npm packages, or a `Private :: Do Not Upload` classifier in `pyproject.toml` for Python packages (unless that file also sets a uv `publish-url`). By default, Sampo still tracks versioning and changelogs for those packages, and tags their releases, but will not attempt to publish them to their registries. To keep their versions and changelogs without tagging them, leave this option off and set `git.tag_unpublished` instead.
 
 > [!NOTE]
 > This tracking still requires a declared `version`. A package that is both not publishable **and** has no `version` (typically a workspace root or an app) is skipped entirely, so it never gets a version tag or release.
@@ -251,31 +277,74 @@ Sampo detects packages within the same monorepo (even one mixing ecosystems) tha
 
 `bump_dependents`: Which dependents the cascade bumps. With `"always"` (default), every dependent gets at least a patch bump. With `"out-of-range"`, a dependent is only bumped when its requirement no longer covers the new version, so one requiring `b` through `^1.0` is left as is when `b` is released as `1.1.0`, and the cascade stops there. Pinned versions (including a bare Cargo version such as `1.0.0`), which Sampo rewrites, and requirements it cannot check (such as `workspace:*` or pre-releases) are still bumped.
 
-`fixed`: An array of dependency groups (default: `[]`) where packages in each group are bumped together with the same version level. Each group is an array of packages and can mix ecosystems. When any package in a group is updated, all other packages in the same group receive the same version bump, regardless of actual dependencies. For example: if `fixed = [["cargo/a", "cargo/b"], ["cargo/c", "cargo/d"]]` and `cargo/a` is updated to `2.0.0` (major), then `cargo/b` will also be bumped to `2.0.0`, but `cargo/c` and `cargo/d` remain unchanged.
+`fixed`: An array of package groups (default: `[]`) whose packages are always released together, with the same bump level. Each group is an array of packages and can mix ecosystems. When any package in a group is released, every other package in the group is released with the same bump level, regardless of actual dependencies. For example: if `fixed = [["cargo/a", "cargo/b"], ["cargo/c", "cargo/d"]]`, `cargo/a` is at `1.2.0`, `cargo/b` is at `0.3.0`, and `cargo/a` gets a minor bump, both are released, as `1.3.0` and `0.4.0` respectively, while `cargo/c` and `cargo/d` remain unchanged.
 
-`linked`: An array of dependency groups (default: `[]`) where affected packages and their dependents are bumped together using the highest bump level in the group. Each group is an array of packages and may include multiple ecosystems. When any package in a group is updated, all packages in the same group that are affected or have workspace dependencies within the group receive the highest version bump level from the group. For example: if `linked = [["cargo/a", "cargo/b"]]` where `cargo/a` depends on `cargo/b`, when `cargo/b` is updated to `2.0.0` (major), then `cargo/a` will also be bumped to `2.0.0`. If `cargo/a` is later updated to `2.1.0` (minor), `cargo/b` remains at `2.0.0` since it's not affected. Finally, if `cargo/b` has a patch update, both `cargo/a` and `cargo/b` will be bumped with patch level since it's the highest bump in the group.
+`linked`: An array of package groups (default: `[]`) whose packages released together share the highest bump level among them. Each group is an array of packages and can mix ecosystems. Unlike in `fixed`, a package of the group that is not released stays unchanged. For example: if `linked = [["cargo/a", "cargo/b"]]` where `cargo/a` depends on `cargo/b`, when `cargo/b` gets a major bump, the dependency cascade patches `cargo/a`, which the group then raises to a major bump. If only `cargo/a` gets a minor bump, `cargo/b` stays unchanged.
 
-> [!WARNING]
-> Packages cannot appear in both `fixed` and `linked` configurations.
+`mirrored`: An array of groups (default: `[]`). Each group lists a parent package, then its mirrors. A mirror always carries the parent's exact version, like the per-platform npm packages of a binary. For example: with `mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]`, both npm packages are released whenever `cargo/my-cli` is, with its version, and their changelogs repeat its section. Mirrors do not appear in the `sampo add` and `sampo pre` prompts or in the release PR. They get tags but no GitHub release. `sampo release` refuses a changeset that names a mirror. `sampo add`, `sampo pre`, `sampo release`, and `sampo publish` refuse a group where a mirror's version differs from its parent's, a mirror has two parents or mirrors of its own, no mirror is listed, or a member is ignored.
+
+A package, including a mirror's parent, can belong to several `fixed` and `linked` groups. Overlapping `fixed` groups merge into one. `linked` groups stay separate, but a member two of them share ties their levels when it is released. A group shares bump levels only among its own members, so a package bumped only through a dependency outside the group gets a patch.
 
 > [!NOTE]
 > Sampo supports range constraints (e.g., `^1.0`, `~1.2`) for internal dependencies. In this case, when a package is released, Sampo validates that the updated version still satisfies the specified range constraints. If not, you'll get an error for packages in `fixed` or `linked` groups, or a warning otherwise.
 
 `npm_stage`: Which npm packages `sampo publish` stages through [npm staged publishing](https://docs.npmjs.com/staged-publishing) (default: `false`), `true` for all of them or a list of patterns matched like `ignore`. A staged version goes live once a maintainer approves it, on npmjs.com or with `npm stage approve`. Sampo tags it when staging and skips it on later runs, so after a rejection, release a new version or delete the tag. A version staged by a run that then failed has no tag, and npm refuses to stage it again until it is approved or rejected. Staging needs npm 11.15.0, pnpm 11.3.0, or Yarn 4.16.0 or later, and Bun and nub packages are staged through npm, with npm's credentials.
 
+### `[distribute]` section
+
+Lists the channels `sampo distribute` sends each release to. Add one `[[distribute.<channel>]]` entry per package and destination.
+
+`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
+
+Homebrew and AUR entries also take the following keys:
+
+`binaries`: The executables to install, which must sit at the root of the archive or in its only top-level directory (default: one, named after the package).
+
+`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
+
+> [!IMPORTANT]
+> For Homebrew and the AUR, Sampo finds the archive of each platform by its file name, which must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`. Both download it without credentials, so the releases of a private repository can only go to a bucket.
+
+#### `[[distribute.homebrew]]`
+
+Writes a formula from the macOS and Linux archives of the release, and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`. Pre-releases are skipped.
+
+`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
+
+`name`: The name of the formula (default: the package name).
+
+#### `[[distribute.aur]]` (beta)
+
+Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives of the release, and pushes them to the [AUR](https://aur.archlinux.org/), which creates the package at the first push. Sampo pushes over SSH with the private key in the `AUR_SSH_PRIVATE_KEY` environment variable, or with the keys `ssh` already has when that variable is not set. Pre-releases are skipped.
+
+`name`: The name of the AUR package (default: the package name followed by `-bin`).
+
+`repository`: The git URL of the package repository (default: `ssh://aur@aur.archlinux.org/<name>.git`).
+
+#### `[[distribute.s3]]` (beta)
+
+Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+
+`bucket`: The name of the bucket.
+
+`prefix`: The path the tags go under (default: the root of the bucket).
+
+`endpoint`: The URL of an S3-compatible store, such as Cloudflare R2 (default: the AWS CLI's own endpoint). For a store that rejects the checksums recent AWS CLI versions add to uploads, set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`.
+
 ## Commands
 
 All commands should be run from the root of the repository:
 
-| Command         | Description                                                                                    |
-| --------------- | ---------------------------------------------------------------------------------------------- |
-| `sampo help`    | Show commands or the help of the given subcommand(s)                                           |
-| `sampo init`    | Initialize Sampo in the current repository                                                     |
-| `sampo add`     | Create a new changeset                                                                         |
-| `sampo pre`     | Manage pre-release versions (enter or exit pre-release mode)                                   |
-| `sampo release` | Consume changesets, and prepare release(s) (bump versions and changelogs)                      |
-| `sampo publish` | Publish packages to registries and tag current versions                                        |
-| `sampo update`  | Update Sampo CLI to the latest version. Optional: can be disabled with `--no-default-features` |
+| Command            | Description                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `sampo help`       | Show commands or the help of the given subcommand(s)                                           |
+| `sampo init`       | Initialize Sampo in the current repository                                                     |
+| `sampo add`        | Create a new changeset                                                                         |
+| `sampo pre`        | Manage pre-release versions (enter or exit pre-release mode)                                   |
+| `sampo release`    | Consume changesets, and prepare release(s) (bump versions and changelogs)                      |
+| `sampo publish`    | Publish packages to registries and tag current versions                                        |
+| `sampo distribute` | Send the binaries of released packages to the `[distribute]` channels, such as a Homebrew tap  |
+| `sampo update`     | Update Sampo CLI to the latest version. Optional: can be disabled with `--no-default-features` |
 
 For detailed command options, use `sampo help <command>` or `sampo <command> --help`.
 

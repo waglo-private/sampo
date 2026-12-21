@@ -8,7 +8,7 @@ use sampo_core::{
     AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, PublishExtraArgs,
     PublishOutput, detect_all_dependency_explanations, detect_github_repo_slug_with_config,
     discover_workspace, enrich_changeset_message, filter_prerelease_entries,
-    get_commit_hash_for_path, load_changesets, run_publish as core_publish,
+    get_commit_hash_for_path, load_changesets, mirror_parents, run_publish as core_publish,
     run_release as core_release, run_stabilize_release as core_stabilize_release,
 };
 use std::collections::BTreeMap;
@@ -86,6 +86,22 @@ pub fn run_publish(
             message: format!("sampo publish failed: {}", e),
         },
     })
+}
+
+pub fn check_distribute_config(workspace: &Path) -> Result<()> {
+    sampo_core::check_distribute_config(workspace).map_err(|e| ActionError::SampoCommandFailed {
+        operation: "distribute".to_string(),
+        message: e.to_string(),
+    })
+}
+
+pub fn run_distribute(workspace: &Path, dry_run: bool, tags: &[String]) -> Result<()> {
+    sampo_core::run_distribute(workspace, dry_run, tags)
+        .map(|_| ())
+        .map_err(|e| ActionError::SampoCommandFailed {
+            operation: "distribute".to_string(),
+            message: e.to_string(),
+        })
 }
 
 /// Dry-run stabilize release to compute the stable version plan.
@@ -180,32 +196,36 @@ pub fn build_release_pr_body(
         .or_else(|| std::env::var("GH_TOKEN").ok());
 
     for cs in &changesets {
+        let mut enriched: Option<String> = None;
         for (pkg_spec, bump, tag) in &cs.entries {
             let identifier = resolve_specifier_identifier(&ws, pkg_spec)?;
             if releases.contains_key(&identifier) {
-                // A pre-release moved preserved changesets, so look them up where they were added.
-                let added_at = changesets_dir.join(cs.path.file_name().unwrap_or_default());
-                let commit_hash = get_commit_hash_for_path(workspace, &added_at);
-                let enriched = if let Some(hash) = commit_hash {
-                    // This branch is rewritten on every push, so crediting someone
-                    // must not subscribe them to it.
-                    enrich_changeset_message(
-                        &cs.message,
-                        &hash,
-                        workspace,
-                        repo_slug.as_deref(),
-                        github_token.as_deref(),
-                        config.changelog_show_commit_hash,
-                        config
-                            .changelog_show_acknowledgments
-                            .then_some(Acknowledgments {
-                                style: AcknowledgmentStyle::Link,
-                                excluded: &config.changelog_exclude_acknowledgments,
-                            }),
-                    )
-                } else {
-                    cs.message.clone()
-                };
+                let message = enriched
+                    .get_or_insert_with(|| {
+                        // A pre-release moved preserved changesets, so look them up where
+                        // they were added.
+                        let added_at = changesets_dir.join(cs.path.file_name().unwrap_or_default());
+                        match get_commit_hash_for_path(workspace, &added_at) {
+                            // This branch is rewritten on every push, so crediting someone
+                            // must not subscribe them to it.
+                            Some(hash) => enrich_changeset_message(
+                                &cs.message,
+                                &hash,
+                                workspace,
+                                repo_slug.as_deref(),
+                                github_token.as_deref(),
+                                config.changelog_show_commit_hash,
+                                config
+                                    .changelog_show_acknowledgments
+                                    .then_some(Acknowledgments {
+                                        style: AcknowledgmentStyle::Link,
+                                        excluded: &config.changelog_exclude_acknowledgments,
+                                    }),
+                            ),
+                            None => cs.message.clone(),
+                        }
+                    })
+                    .clone();
                 let category = if let Some(t) = tag {
                     ChangelogCategory::Tag(t.clone())
                 } else {
@@ -214,7 +234,7 @@ pub fn build_release_pr_body(
                 messages_by_pkg
                     .entry(identifier)
                     .or_default()
-                    .push((enriched, category));
+                    .push((message, category));
             }
         }
     }
@@ -252,7 +272,12 @@ pub fn build_release_pr_body(
     let mut bump_only: Vec<String> = Vec::new();
 
     // Deterministic crate order by name
-    let mut crate_ids: Vec<_> = releases.keys().cloned().collect();
+    let mirrors = mirror_parents(&ws, config)?;
+    let mut crate_ids: Vec<_> = releases
+        .keys()
+        .filter(|identifier| !mirrors.contains_key(*identifier))
+        .cloned()
+        .collect();
     crate_ids.sort();
     for identifier in crate_ids {
         let (fallback_name, old_version, new_version) = &releases[&identifier];
@@ -606,6 +631,48 @@ mod tests {
         assert!(pr_body.contains("breaking: b breaking change"));
         // Fixed dependency should show dependency update too
         assert!(pr_body.contains("Updated dependencies: b@2.0.0"));
+    }
+
+    #[test]
+    fn test_mirrors_are_left_out_of_pr_body() {
+        let _branch = EnvVarGuard::set_branch("main");
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        for name in ["cli", "bin"] {
+            let dir = root.join("crates").join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname=\"{name}\"\nversion=\"1.0.0\"\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
+        fs::write(
+            root.join(".sampo/config.toml"),
+            "[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".sampo/changesets/cli.md"),
+            "---\ncli: minor\n---\n\nfeat: cli feature\n",
+        )
+        .unwrap();
+
+        let plan = capture_release_plan(root).unwrap();
+        assert!(plan.releases.contains_key("cargo/bin"));
+        let config = Config::load(root).unwrap();
+        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+
+        assert!(pr_body.contains("## cli 1.0.0 -> 1.1.0"), "{pr_body}");
+        assert!(!pr_body.contains("bin"), "{pr_body}");
     }
 
     #[test]

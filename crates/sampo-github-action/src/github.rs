@@ -1,6 +1,7 @@
 use crate::error::{ActionError, Result};
-use reqwest::Url;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::{IntoUrl, Method, StatusCode, Url};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -39,8 +40,26 @@ struct GraphQLRequest {
 
 #[derive(Debug, Deserialize)]
 struct PullRequest {
-    number: u64,
     html_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExistingPullRequest {
+    number: u64,
+    head: PullRequestBranch,
+    base: PullRequestBranch,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestBranch {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<PullRequestRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestRepository {
+    full_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +168,14 @@ impl GitHubClient {
         format!("Bearer {}", self.token)
     }
 
+    fn request(&self, method: Method, url: impl IntoUrl) -> RequestBuilder {
+        self.client
+            .request(method, url)
+            .header("Authorization", self.auth_header())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
     /// Create or update a GitHub Pull Request
     pub fn ensure_pull_request(
         &self,
@@ -169,26 +196,15 @@ impl GitHubClient {
         };
 
         // Try to create the PR
-        let response = self
-            .client
-            .post(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&payload)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-create-pr".to_string(),
-                message: format!("HTTP request to {} failed: {}", api_url, e),
-            })?;
+        let response = send(
+            self.request(Method::POST, &api_url).json(&payload),
+            "github-create-pr",
+            &format!("HTTP request to {} failed", api_url),
+        )?;
 
         if response.status().is_success() {
-            let pr: PullRequest = response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-create-pr".to_string(),
-                    message: format!("Failed to parse successful PR response: {}", e),
-                })?;
+            let pr: PullRequest =
+                parse_json(response, "github-create-pr", "successful PR response")?;
 
             println!("PR created successfully: {}", pr.html_url);
             return Ok(());
@@ -204,9 +220,23 @@ impl GitHubClient {
             })?;
 
         // Check if PR already exists
-        if status == 422 && error_text.contains("A pull request already exists") {
+        let head_filter = if status == 422 && error_text.contains("A pull request already exists") {
+            let owner = self.repo.split('/').next().unwrap_or("");
+            Some(format!("{}:{}", owner, head_branch))
+        } else if status == 409 && error_text.contains("pull request already exists") {
+            Some(head_branch.to_string())
+        } else {
+            None
+        };
+        if let Some(head_filter) = head_filter {
             println!("PR already exists, attempting to update...");
-            return self.find_and_update_existing_pr(head_branch, title, body);
+            return self.find_and_update_existing_pr(
+                head_branch,
+                base_branch,
+                title,
+                body,
+                &head_filter,
+            );
         }
 
         // Return the GitHub API error with context
@@ -222,50 +252,55 @@ impl GitHubClient {
     fn find_and_update_existing_pr(
         &self,
         head_branch: &str,
+        base_branch: &str,
         title: &str,
         body: &str,
+        head_filter: &str,
     ) -> Result<()> {
-        let owner = self.repo.split('/').next().unwrap_or("");
-        let list_url = format!(
-            "{}/repos/{}/pulls?state=open&head={}:{}",
-            self.api_url, self.repo, owner, head_branch
-        );
+        let list_url = Url::parse_with_params(
+            &format!("{}/repos/{}/pulls", self.api_url, self.repo),
+            [
+                ("state", "open"),
+                ("head", head_filter),
+                ("base", base_branch),
+            ],
+        )
+        .map_err(|e| ActionError::SampoCommandFailed {
+            operation: "github-list-prs".to_string(),
+            message: format!("Invalid PR list URL: {}", e),
+        })?;
 
-        let response = self
-            .client
-            .get(&list_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-list-prs".to_string(),
-                message: format!("HTTP request to {} failed: {}", list_url, e),
-            })?;
+        let response = send(
+            self.request(Method::GET, list_url.as_str()),
+            "github-list-prs",
+            &format!("HTTP request to {} failed", list_url),
+        )?;
+        let response = check_status(response, "github-list-prs", |status, error_text| {
+            format!("Failed to list PRs ({}): {}", status, error_text)
+        })?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-list-prs".to_string(),
-                message: format!("Failed to list PRs ({}): {}", status, error_text),
-            });
-        }
+        let prs: Vec<ExistingPullRequest> =
+            parse_json(response, "github-list-prs", "PR list response")?;
 
-        let prs: Vec<PullRequest> =
-            response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-list-prs".to_string(),
-                    message: format!("Failed to parse PR list response: {}", e),
-                })?;
-
-        if let Some(pr) = prs.first() {
+        if let Some(pr) = prs.iter().find(|pr| {
+            pr.head.branch == head_branch
+                && pr.base.branch == base_branch
+                && pr
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&self.repo))
+        }) {
             println!("Found existing PR #{}, updating...", pr.number);
             self.update_pull_request(pr.number, title, body)
         } else {
-            println!("No open PR found for {}:{}", self.repo, head_branch);
-            Ok(())
+            Err(ActionError::SampoCommandFailed {
+                operation: "github-list-prs".to_string(),
+                message: format!(
+                    "No matching open PR found for {}:{} -> {}",
+                    self.repo, head_branch, base_branch
+                ),
+            })
         }
     }
 
@@ -278,40 +313,22 @@ impl GitHubClient {
             body: body.to_string(),
         };
 
-        let response = self
-            .client
-            .patch(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&payload)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-update-pr".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
+        let response = send(
+            self.request(Method::PATCH, &api_url).json(&payload),
+            "github-update-pr",
+            "HTTP request failed",
+        )?;
+        let response = check_status(response, "github-update-pr", |status, error_text| {
+            format!(
+                "Failed to update PR #{} ({}): {}",
+                pr_number, status, error_text
+            )
+        })?;
 
-        if response.status().is_success() {
-            let pr: PullRequest = response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-update-pr".to_string(),
-                    message: format!("Failed to parse PR response: {}", e),
-                })?;
+        let pr: PullRequest = parse_json(response, "github-update-pr", "PR response")?;
 
-            println!("PR updated successfully: {}", pr.html_url);
-            Ok(())
-        } else {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            Err(ActionError::SampoCommandFailed {
-                operation: "github-update-pr".to_string(),
-                message: format!(
-                    "Failed to update PR #{} ({}): {}",
-                    pr_number, status, error_text
-                ),
-            })
-        }
+        println!("PR updated successfully: {}", pr.html_url);
+        Ok(())
     }
 
     /// Create a GitHub Release for a tag, or return the published one it already has.
@@ -332,27 +349,15 @@ impl GitHubClient {
             prerelease,
         };
 
-        let response = self
-            .client
-            .post(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&payload)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-create-release".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
+        let response = send(
+            self.request(Method::POST, &api_url).json(&payload),
+            "github-create-release",
+            "HTTP request failed",
+        )?;
 
         if response.status().is_success() {
             let release: Release =
-                response
-                    .json()
-                    .map_err(|e| ActionError::SampoCommandFailed {
-                        operation: "github-create-release".to_string(),
-                        message: format!("Failed to parse release response: {}", e),
-                    })?;
+                parse_json(response, "github-create-release", "release response")?;
 
             let kind = if release.draft { "draft " } else { "" };
             println!(
@@ -368,14 +373,20 @@ impl GitHubClient {
             let status = response.status();
             let error_text = response.text().unwrap_or_default();
 
-            if status == 422 && error_text.contains("already_exists") {
+            // When the tag already has a release, GitHub answers 422 `already_exists` and
+            // Forgejo 409. Forgejo's tag lookup also returns drafts, which aren't published.
+            if status == 409 || (status == 422 && error_text.contains("already_exists")) {
                 println!("Release for {} already exists, fetching it.", tag);
-                return self.published_release_by_tag(tag)?.ok_or_else(|| {
-                    ActionError::SampoCommandFailed {
+                return self
+                    .published_release_by_tag(tag)?
+                    .filter(|release| !release.draft)
+                    .ok_or_else(|| ActionError::SampoCommandFailed {
                         operation: "github-get-release".to_string(),
-                        message: format!("No published release found for tag {}", tag),
-                    }
-                });
+                        message: format!(
+                            "No published release found for tag {} ({}): {}",
+                            tag, status, error_text
+                        ),
+                    });
             }
 
             Err(ActionError::SampoCommandFailed {
@@ -393,85 +404,52 @@ impl GitHubClient {
         }
     }
 
-    /// `releases/tags/{tag}` returns published releases only.
+    /// `releases/tags/{tag}` returns published releases only, on GitHub. Forgejo also returns
+    /// drafts to writers.
     fn published_release_by_tag(&self, tag: &str) -> Result<Option<Release>> {
         let api_url = format!("{}/repos/{}/releases/tags/{}", self.api_url, self.repo, tag);
 
-        let response = self
-            .client
-            .get(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-get-release".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
+        let response = send(
+            self.request(Method::GET, &api_url),
+            "github-get-release",
+            "HTTP request failed",
+        )?;
 
         if response.status() == 404 {
             return Ok(None);
         }
-        if response.status().is_success() {
-            let release: Release =
-                response
-                    .json()
-                    .map_err(|e| ActionError::SampoCommandFailed {
-                        operation: "github-get-release".to_string(),
-                        message: format!("Failed to parse release response: {}", e),
-                    })?;
+        let response = check_status(response, "github-get-release", |status, error_text| {
+            format!(
+                "Failed to fetch release for tag {} ({}): {}",
+                tag, status, error_text
+            )
+        })?;
 
-            println!(
-                "Found existing GitHub release for {}: {}",
-                tag, release.html_url
-            );
+        let release: Release = parse_json(response, "github-get-release", "release response")?;
 
-            Ok(Some(release.without_upload_url_template()))
-        } else {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            Err(ActionError::SampoCommandFailed {
-                operation: "github-get-release".to_string(),
-                message: format!(
-                    "Failed to fetch release for tag {} ({}): {}",
-                    tag, status, error_text
-                ),
-            })
-        }
+        println!(
+            "Found existing GitHub release for {}: {}",
+            tag, release.html_url
+        );
+
+        Ok(Some(release.without_upload_url_template()))
     }
 
     /// Only the 100 most recent releases are searched.
     fn draft_release_by_tag(&self, tag: &str) -> Result<Option<Release>> {
         let api_url = format!("{}/repos/{}/releases?per_page=100", self.api_url, self.repo);
 
-        let response = self
-            .client
-            .get(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-list-releases".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-list-releases".to_string(),
-                message: format!("Failed to list releases ({}): {}", status, error_text),
-            });
-        }
+        let response = send(
+            self.request(Method::GET, &api_url),
+            "github-list-releases",
+            "HTTP request failed",
+        )?;
+        let response = check_status(response, "github-list-releases", |status, error_text| {
+            format!("Failed to list releases ({}): {}", status, error_text)
+        })?;
 
         let releases: Vec<Release> =
-            response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-list-releases".to_string(),
-                    message: format!("Failed to parse release list response: {}", e),
-                })?;
+            parse_json(response, "github-list-releases", "release list response")?;
 
         let draft = releases
             .into_iter()
@@ -488,30 +466,71 @@ impl GitHubClient {
             self.api_url, self.repo, release.id
         );
 
-        let response = self
-            .client
-            .patch(&api_url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&PublishReleasePayload { draft: false })
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-publish-release".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
+        let response = send(
+            self.request(Method::PATCH, &api_url)
+                .json(&PublishReleasePayload { draft: false }),
+            "github-publish-release",
+            "HTTP request failed",
+        )?;
+        check_status(response, "github-publish-release", |status, error_text| {
+            format!("Failed to publish release ({}): {}", status, error_text)
+        })?;
 
-        if response.status().is_success() {
-            println!("Published GitHub release {}", release.tag_name);
-            Ok(())
-        } else {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            Err(ActionError::SampoCommandFailed {
-                operation: "github-publish-release".to_string(),
-                message: format!("Failed to publish release ({}): {}", status, error_text),
-            })
+        println!("Published GitHub release {}", release.tag_name);
+        Ok(())
+    }
+
+    fn graphql<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        kind: &str,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<Option<T>> {
+        let payload = GraphQLRequest {
+            query: query.to_string(),
+            variables,
+        };
+
+        let response = send(
+            self.client
+                .post("https://api.github.com/graphql")
+                .header("Authorization", self.auth_header())
+                .header("Accept", "application/vnd.github+json")
+                .json(&payload),
+            operation,
+            "GraphQL request failed",
+        )?;
+        let response = check_status(response, operation, |status, error_text| {
+            let hint = if status.as_u16() == 404 {
+                "Hint: Discussions may be disabled on this repository, or the token lacks discussions permissions. Enable Discussions in Settings and grant `permissions: discussions: write` in the workflow."
+            } else if status.as_u16() == 403 {
+                "Hint: Missing permissions. Grant `permissions: discussions: write` in the workflow."
+            } else {
+                ""
+            };
+            format!(
+                "GraphQL {} failed ({}): {}{}{}",
+                kind,
+                status,
+                error_text,
+                if hint.is_empty() { "" } else { " — " },
+                hint
+            )
+        })?;
+
+        let graphql_response: GraphQLResponse<T> =
+            parse_json(response, operation, "GraphQL response")?;
+
+        if let Some(errors) = graphql_response.errors {
+            let error_messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
+            return Err(ActionError::SampoCommandFailed {
+                operation: operation.to_string(),
+                message: format!("GraphQL errors: {}", error_messages.join(", ")),
+            });
         }
+
+        Ok(graphql_response.data)
     }
 
     /// Get discussion categories for the repository using GraphQL
@@ -544,63 +563,13 @@ impl GitHubClient {
             "name": name,
         });
 
-        let payload = GraphQLRequest {
-            query: query.to_string(),
-            variables,
-        };
-
-        let response = self
-            .client
-            .post("https://api.github.com/graphql")
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .json(&payload)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-list-discussion-categories".to_string(),
-                message: format!("GraphQL request failed: {}", e),
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            let hint = if status.as_u16() == 404 {
-                "Hint: Discussions may be disabled on this repository, or the token lacks discussions permissions. Enable Discussions in Settings and grant `permissions: discussions: write` in the workflow."
-            } else if status.as_u16() == 403 {
-                "Hint: Missing permissions. Grant `permissions: discussions: write` in the workflow."
-            } else {
-                ""
-            };
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-list-discussion-categories".to_string(),
-                message: format!(
-                    "GraphQL query failed ({}): {}{}{}",
-                    status,
-                    error_text,
-                    if hint.is_empty() { "" } else { " — " },
-                    hint
-                ),
-            });
-        }
-
-        let graphql_response: GraphQLResponse<RepositoryData> =
-            response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-list-discussion-categories".to_string(),
-                    message: format!("Failed to parse GraphQL response: {}", e),
-                })?;
-
-        if let Some(errors) = graphql_response.errors {
-            let error_messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-list-discussion-categories".to_string(),
-                message: format!("GraphQL errors: {}", error_messages.join(", ")),
-            });
-        }
-
-        let data = graphql_response
-            .data
+        let data: RepositoryData = self
+            .graphql(
+                "github-list-discussion-categories",
+                "query",
+                query,
+                variables,
+            )?
             .ok_or_else(|| ActionError::SampoCommandFailed {
                 operation: "github-list-discussion-categories".to_string(),
                 message: "No data in GraphQL response".to_string(),
@@ -665,60 +634,12 @@ impl GitHubClient {
             "body": body_with_link,
         });
 
-        let payload = GraphQLRequest {
-            query: mutation.to_string(),
+        self.graphql::<serde_json::Value>(
+            "github-create-discussion",
+            "mutation",
+            mutation,
             variables,
-        };
-
-        let response = self
-            .client
-            .post("https://api.github.com/graphql")
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .json(&payload)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-create-discussion".to_string(),
-                message: format!("GraphQL request failed: {}", e),
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            let hint = if status.as_u16() == 404 {
-                "Hint: Discussions may be disabled on this repository, or the token lacks discussions permissions. Enable Discussions in Settings and grant `permissions: discussions: write` in the workflow."
-            } else if status.as_u16() == 403 {
-                "Hint: Missing permissions. Grant `permissions: discussions: write` in the workflow."
-            } else {
-                ""
-            };
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-create-discussion".to_string(),
-                message: format!(
-                    "GraphQL mutation failed ({}): {}{}{}",
-                    status,
-                    error_text,
-                    if hint.is_empty() { "" } else { " — " },
-                    hint
-                ),
-            });
-        }
-
-        let graphql_response: GraphQLResponse<serde_json::Value> =
-            response
-                .json()
-                .map_err(|e| ActionError::SampoCommandFailed {
-                    operation: "github-create-discussion".to_string(),
-                    message: format!("Failed to parse GraphQL response: {}", e),
-                })?;
-
-        if let Some(errors) = graphql_response.errors {
-            let error_messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-create-discussion".to_string(),
-                message: format!("GraphQL errors: {}", error_messages.join(", ")),
-            });
-        }
+        )?;
 
         println!("Opened GitHub Discussion for {}", tag);
         Ok(())
@@ -749,37 +670,277 @@ impl GitHubClient {
         })?;
         url.query_pairs_mut().append_pair("name", asset_name);
 
-        let response = self
-            .client
-            .post(url)
-            .header("Authorization", self.auth_header())
-            .header("Accept", "application/vnd.github+json")
-            .header("Content-Type", "application/octet-stream")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .timeout(ASSET_UPLOAD_TIMEOUT)
-            .body(asset_bytes)
-            .send()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "release-asset-upload".to_string(),
-                message: format!("HTTP request failed: {}", e),
-            })?;
+        let response = send(
+            self.request(Method::POST, url)
+                .header("Content-Type", "application/octet-stream")
+                .timeout(ASSET_UPLOAD_TIMEOUT)
+                .body(asset_bytes),
+            "release-asset-upload",
+            "HTTP request failed",
+        )?;
+        check_status(response, "release-asset-upload", |status, error_text| {
+            format!("Failed to upload asset ({}): {}", status, error_text)
+        })?;
 
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let status = response.status();
-            let error_text = response.text().unwrap_or_default();
-            Err(ActionError::SampoCommandFailed {
-                operation: "release-asset-upload".to_string(),
-                message: format!("Failed to upload asset ({}): {}", status, error_text),
-            })
-        }
+        Ok(())
     }
+}
+
+fn send(request: RequestBuilder, operation: &str, failure: &str) -> Result<Response> {
+    request.send().map_err(|e| ActionError::SampoCommandFailed {
+        operation: operation.to_string(),
+        message: format!("{}: {}", failure, e),
+    })
+}
+
+fn check_status(
+    response: Response,
+    operation: &str,
+    failure: impl FnOnce(StatusCode, &str) -> String,
+) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let error_text = response.text().unwrap_or_default();
+    Err(ActionError::SampoCommandFailed {
+        operation: operation.to_string(),
+        message: failure(status, &error_text),
+    })
+}
+
+fn parse_json<T: DeserializeOwned>(response: Response, operation: &str, what: &str) -> Result<T> {
+    response
+        .json()
+        .map_err(|e| ActionError::SampoCommandFailed {
+            operation: operation.to_string(),
+            message: format!("Failed to parse {}: {}", what, e),
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GitHub API stand-in that answers each request with the next of `replies`, then refuses
+    /// connections. Records each request as `METHOD target`, followed by its body if it has one.
+    fn serve_api(
+        replies: &[(&str, &str)],
+    ) -> (GitHubClient, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = GitHubClient {
+            client: Client::new(),
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+            repo: "owner/repo".into(),
+            token: "token".into(),
+        };
+        let replies: Vec<(String, String)> = replies
+            .iter()
+            .map(|&(status, body)| (status.to_string(), body.to_string()))
+            .collect();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for ((status, body), mut stream) in
+                replies.into_iter().zip(listener.incoming().flatten())
+            {
+                let mut reader = BufReader::new(&stream);
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0; content_length];
+                let _ = reader.read_exact(&mut body_bytes);
+                let mut request = request_line.split_whitespace().take(2).collect::<Vec<_>>();
+                let request_body = String::from_utf8_lossy(&body_bytes);
+                if !request_body.is_empty() {
+                    request.push(&request_body);
+                }
+                recorded.lock().unwrap().push(request.join(" "));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (client, requests)
+    }
+
+    /// Open PRs that share the release PR's head or base, but not both, or come from a fork.
+    const OTHER_PRS: &str = r#"{"number":1,"head":{"ref":"release/main","repo":{"full_name":"other/repo"}},"base":{"ref":"main"}},{"number":3,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"next"}},{"number":4,"head":{"ref":"release/next","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}"#;
+    const RELEASE_PR: &str = r#"{"number":2,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}"#;
+    const UPDATED_PR: &str = r#"{"number":2,"html_url":"https://example.com/2"}"#;
+    const CREATE_REQUEST: &str = r#"POST /repos/owner/repo/pulls {"title":"title","head":"release/main","base":"main","body":"body"}"#;
+    const UPDATE_REQUEST: &str =
+        r#"PATCH /repos/owner/repo/pulls/2 {"title":"title","body":"body"}"#;
+
+    #[test]
+    fn forgejo_duplicate_updates_only_the_matching_pr() {
+        let (client, requests) = serve_api(&[
+            (
+                "409 Conflict",
+                r#"{"message":"pull request already exists for these targets"}"#,
+            ),
+            ("200 OK", &format!("[{OTHER_PRS},{RELEASE_PR}]")),
+            ("200 OK", UPDATED_PR),
+        ]);
+        client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=release%2Fmain&base=main",
+                UPDATE_REQUEST,
+            ]
+        );
+    }
+
+    #[test]
+    fn github_duplicate_updates_the_matching_pr() {
+        let (client, requests) = serve_api(&[
+            (
+                "422 Unprocessable Entity",
+                r#"{"message":"A pull request already exists"}"#,
+            ),
+            ("200 OK", &format!("[{OTHER_PRS},{RELEASE_PR}]")),
+            ("200 OK", UPDATED_PR),
+        ]);
+        client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=owner%3Arelease%2Fmain&base=main",
+                UPDATE_REQUEST,
+            ]
+        );
+    }
+
+    #[test]
+    fn unrelated_conflict_is_an_error() {
+        let (client, requests) =
+            serve_api(&[("409 Conflict", r#"{"message":"branch is locked"}"#)]);
+        let error = client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap_err();
+        assert!(error.to_string().contains("branch is locked"));
+        assert_eq!(*requests.lock().unwrap(), [CREATE_REQUEST]);
+    }
+
+    #[test]
+    fn missing_matching_pr_is_an_error() {
+        let (client, requests) = serve_api(&[
+            (
+                "409 Conflict",
+                r#"{"message":"pull request already exists"}"#,
+            ),
+            ("200 OK", &format!("[{OTHER_PRS}]")),
+        ]);
+        let error = client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap_err();
+        assert!(error.to_string().contains("No matching open PR"));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=release%2Fmain&base=main",
+            ]
+        );
+    }
+
+    #[test]
+    fn forgejo_existing_release_is_a_successful_retry() {
+        let (client, requests) = serve_api(&[
+            ("409 Conflict", r#"{"message":"Release has no Tag"}"#),
+            (
+                "200 OK",
+                r#"{"id":1,"tag_name":"example-v1.2.3","upload_url":"https://example.com/upload{?name}","html_url":"https://example.com/release","draft":false}"#,
+            ),
+        ]);
+        let release = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap();
+        assert!(!release.created);
+        assert_eq!(release.tag_name, "example-v1.2.3");
+        assert_eq!(
+            requests.lock().unwrap()[1],
+            "GET /repos/owner/repo/releases/tags/example-v1.2.3"
+        );
+    }
+
+    #[test]
+    fn github_existing_release_is_a_successful_retry() {
+        let (client, requests) = serve_api(&[
+            (
+                "422 Unprocessable Entity",
+                r#"{"errors":[{"code":"already_exists"}]}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"id":1,"tag_name":"example-v1.2.3","upload_url":"https://example.com/upload{?name}","html_url":"https://example.com/release","draft":false}"#,
+            ),
+        ]);
+        let release = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap();
+        assert!(!release.created);
+        assert_eq!(
+            requests.lock().unwrap()[1],
+            "GET /repos/owner/repo/releases/tags/example-v1.2.3"
+        );
+    }
+
+    #[test]
+    fn conflict_without_published_release_remains_an_error() {
+        let (client, requests) = serve_api(&[
+            ("409 Conflict", r#"{"message":"Release has no Tag"}"#),
+            ("404 Not Found", r#"{"message":"not found"}"#),
+        ]);
+        let error = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("Release has no Tag"));
+        assert_eq!(
+            requests.lock().unwrap()[1],
+            "GET /repos/owner/repo/releases/tags/example-v1.2.3"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn forgejo_conflict_with_draft_release_is_an_error() {
+        let (client, _) = serve_api(&[
+            ("409 Conflict", r#"{"message":"Release has no Tag"}"#),
+            (
+                "200 OK",
+                r#"{"id":1,"tag_name":"example-v1.2.3","upload_url":"https://example.com/upload{?name}","html_url":"https://example.com/release","draft":true}"#,
+            ),
+        ]);
+        let error = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("No published release found"));
+    }
 
     #[test]
     fn test_payload_serialization() {

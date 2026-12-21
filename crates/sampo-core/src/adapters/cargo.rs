@@ -1,5 +1,8 @@
 /// Cargo ecosystem adapter for all Cargo operations.
-use crate::adapters::{format_command_display, has_flag};
+use crate::adapters::registry::http_client;
+use crate::adapters::{
+    dry_run_error, format_command_display, has_flag, normalize_path, spawn_error,
+};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::types::{ConstraintCheckResult, PackageInfo, PackageKind, Workspace};
 use cargo_metadata::{Dependency, DependencyKind, MetadataCommand};
@@ -9,9 +12,8 @@ use semver::{Version, VersionReq};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 const CARGO_MANIFEST: &str = "Cargo.toml";
@@ -105,9 +107,7 @@ impl CargoAdapter {
             cmd.arg("--dry-run");
         }
 
-        if !extra_args.is_empty() {
-            cmd.args(extra_args);
-        }
+        cmd.args(extra_args);
 
         println!("Running: {}", format_command_display(&cmd));
 
@@ -213,9 +213,7 @@ pub fn workspace_publish_dry_run(
         cmd.arg("--package").arg(pkg);
     }
 
-    if !extra_args.is_empty() {
-        cmd.args(extra_args);
-    }
+    cmd.args(extra_args);
 
     println!("Running: {}", format_command_display(&cmd));
 
@@ -301,27 +299,12 @@ pub(super) fn publish_dry_run(
             continue;
         }
 
-        run_cargo_dry_run(package, manifest, extra_args)?;
+        CargoAdapter
+            .publish(manifest, true, extra_args)
+            .map_err(|err| dry_run_error(package, err))?;
     }
 
     Ok(skipped)
-}
-
-fn run_cargo_dry_run(
-    package: &PackageInfo,
-    manifest_path: &Path,
-    extra_args: &[String],
-) -> Result<()> {
-    CargoAdapter
-        .publish(manifest_path, true, extra_args)
-        .map_err(|err| match err {
-            SampoError::Publish(message) => SampoError::Publish(format!(
-                "Dry-run publish failed for {}: {}",
-                package.display_name(true),
-                message
-            )),
-            other => other,
-        })
 }
 
 fn read_manifest_publishable(manifest_path: &Path) -> Result<bool> {
@@ -487,14 +470,12 @@ fn version_exists_via_cargo_info(
     }
 
     let output = cmd.output().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
+        spawn_error(err, || {
             SampoError::Publish(
                 "cargo not found in PATH; it is needed to check existing versions on alternative registries"
                     .to_string(),
             )
-        } else {
-            SampoError::Io(err)
-        }
+        })
     })?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -536,10 +517,7 @@ fn version_exists_on_crates_io(crate_name: &str, version: &str) -> Result<bool> 
     let base = "https://crates.io/api/v1".to_string();
     let url = format!("{}/crates/{}/{}", base, crate_name, version);
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("sampo-core/{}", env!("CARGO_PKG_VERSION")))
-        .build()
+    let client = http_client()
         .map_err(|e| SampoError::Publish(format!("failed to build HTTP client: {}", e)))?;
 
     let res = client
@@ -852,6 +830,67 @@ pub fn has_workspace_version_inheritance(manifest_content: &str) -> Result<bool>
     Ok(has_workspace_flag(version_item))
 }
 
+/// Fail before any manifest is written when the plan gives crates that inherit
+/// `workspace.package.version` different versions.
+pub(super) fn validate_release_plan(
+    members: &[PackageInfo],
+    new_version_by_id: &BTreeMap<String, String>,
+) -> Result<()> {
+    let new_version_by_name: BTreeMap<String, String> = members
+        .iter()
+        .filter(|member| member.kind == PackageKind::Cargo)
+        .filter_map(|member| {
+            let version = new_version_by_id.get(&member.identifier)?;
+            Some((member.name.clone(), version.clone()))
+        })
+        .collect();
+    inherited_workspace_version(members, &new_version_by_name)?;
+    Ok(())
+}
+
+/// The version that the planned crates inheriting `workspace.package.version` take. It is an
+/// error when the plan gives them different versions.
+fn inherited_workspace_version(
+    members: &[PackageInfo],
+    new_version_by_name: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    let mut inherited: Vec<(&str, &String)> = Vec::new();
+
+    for member in members {
+        if member.kind != PackageKind::Cargo {
+            continue;
+        }
+
+        let Some(new_version) = new_version_by_name.get(&member.name) else {
+            continue;
+        };
+
+        let member_manifest = member.path.join(CARGO_MANIFEST);
+        let content = fs::read_to_string(&member_manifest)?;
+
+        if !has_workspace_version_inheritance(&content)? {
+            continue;
+        }
+
+        inherited.push((&member.name, new_version));
+    }
+
+    let Some(&(_, version)) = inherited.first() else {
+        return Ok(None);
+    };
+    if inherited.iter().any(|(_, other)| *other != version) {
+        let planned: Vec<String> = inherited
+            .iter()
+            .map(|(name, version)| format!("'{name}' {version}"))
+            .collect();
+        return Err(SampoError::Release(format!(
+            "The crates that inherit workspace.package.version would get different versions: {}. Group them with packages.fixed, or give them explicit versions.",
+            planned.join(", ")
+        )));
+    }
+    Ok(Some(version.clone()))
+}
+
 /// Finalize the workspace root manifest after member manifests have been updated.
 ///
 /// Reads each Cargo member manifest to detect `version.workspace = true`, cross-references with
@@ -863,36 +902,7 @@ pub fn finalize_workspace_root(
     members: &[PackageInfo],
     new_version_by_name: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let mut workspace_version: Option<String> = None;
-
-    for member in members {
-        if member.kind != PackageKind::Cargo {
-            continue;
-        }
-
-        let member_manifest = member.path.join(CARGO_MANIFEST);
-        let content = fs::read_to_string(&member_manifest)?;
-
-        if !has_workspace_version_inheritance(&content)? {
-            continue;
-        }
-
-        if let Some(new_version) = new_version_by_name.get(&member.name) {
-            match &workspace_version {
-                None => {
-                    workspace_version = Some(new_version.clone());
-                }
-                Some(existing) if existing != new_version => {
-                    return Err(SampoError::Release(format!(
-                        "workspace-inherited packages resolved to conflicting versions: '{}' and '{}'",
-                        existing, new_version
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-
+    let workspace_version = inherited_workspace_version(members, new_version_by_name)?;
     let manifest_path = workspace_root.join(CARGO_MANIFEST);
     let input = fs::read_to_string(&manifest_path)?;
 
@@ -1117,29 +1127,6 @@ fn parse_numeric_shorthand(value: &str) -> Option<Vec<u64>> {
     Some(numeric_segments)
 }
 
-/// Clean a path by resolving .. and . components
-fn clean_path(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // pop only normal components; keep root prefixes
-                if !matches!(
-                    result.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    result.pop();
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
-                result.push(component);
-            }
-        }
-    }
-    result
-}
-
 /// Parse workspace members from the root Cargo.toml
 fn parse_cargo_workspace_members(
     root: &Path,
@@ -1191,7 +1178,7 @@ fn expand_cargo_member_pattern(
         }
     } else {
         // Plain path
-        let member_path = clean_path(&root.join(pattern));
+        let member_path = normalize_path(&root.join(pattern));
         if member_path.join("Cargo.toml").exists() {
             paths.push(member_path);
         } else {
@@ -1241,7 +1228,7 @@ fn collect_cargo_internal_deps(
                     .get("package")
                     .and_then(toml::Value::as_str)
                     .unwrap_or(dep_name);
-                if name_to_path.get(package_name) != Some(&clean_path(&base.join(path))) {
+                if name_to_path.get(package_name) != Some(&normalize_path(&base.join(path))) {
                     continue;
                 }
                 let id = PackageInfo::dependency_identifier(PackageKind::Cargo, package_name);
