@@ -1,5 +1,11 @@
 # @bruits/sampo-win32-x64
 
+## 0.29.1 — 2026-12-22
+
+### Patch changes
+
+- [b247e1f](https://github.com/waglo-private/sampo/commit/b247e1fb623de0ed9932769d6aced11ec8711534) Updated dependencies: every crate within its range, and dirs 7, changesets 0.5, tree-sitter-erlang 0.23 and jsonwebtoken 12. — Thanks @millette!
+
 ## 0.29.0 — 2026-12-21
 
 ### Minor changes

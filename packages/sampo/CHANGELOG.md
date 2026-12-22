@@ -1,6 +1,6 @@
 # sampo
 
-## 0.27.0 ... 0.29.0 — 2026-12-21
+## 0.27.0 ... 0.29.1 — 2026-12-22
 
 Version bump only, to follow other packages.
 
